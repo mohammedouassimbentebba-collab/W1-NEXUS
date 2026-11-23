@@ -6,7 +6,7 @@
  * and POSIX rlimits on Unix, while guaranteeing zero artificial throttling or
  * token truncation of model reasoning and computational workflows.
  * 
- * Licensed under Apache-2.0
+ * Licensed under MPL-2.0
  */
 
 #ifndef W1_SANDBOX_H
@@ -14,6 +14,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+
+#define W1_SANDBOX_ABI_VERSION 2U
 
 #ifdef _WIN32
   #define W1_EXPORT __declspec(dllexport)
@@ -36,6 +38,7 @@ typedef struct {
     uint32_t max_processes;       /* Max concurrent child processes (prevents fork-bombs) */
     int32_t  unconstrained_cpu;   /* 1 = high/normal CPU priority, no artificial throttling */
     const char* working_dir;      /* Isolated execution directory (NULL = current) */
+    uint64_t max_capture_bytes;   /* Max stdout/stderr capture bytes (0 = default 64MB) */
 } W1SandboxConfig;
 
 /**
@@ -45,6 +48,7 @@ typedef struct {
     int32_t  exit_code;           /* Process exit code (-1 on timeout/abort) */
     int32_t  timed_out;           /* 1 if process exceeded timeout_ms, else 0 */
     int32_t  memory_exceeded;     /* 1 if process exceeded memory envelope, else 0 */
+    int32_t  truncated;           /* 1 if stdout or stderr exceeded capture ceiling, else 0 */
     uint64_t peak_memory_bytes;   /* Peak memory consumed during execution */
     uint64_t elapsed_ms;          /* Total wall-clock execution duration in ms */
     char*    stdout_buffer;       /* Full stdout stream (dynamically allocated) */
@@ -52,6 +56,11 @@ typedef struct {
     char*    stderr_buffer;       /* Full stderr stream (dynamically allocated) */
     uint64_t stderr_len;          /* Length of stderr stream */
 } W1SandboxResult;
+
+/**
+ * Returns the compiled C-ABI version for stale binary detection.
+ */
+W1_EXPORT uint32_t w1_sandbox_abi_version(void);
 
 /**
  * Executes a command within the native aerospace containment envelope.

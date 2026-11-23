@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { spawnSync } = require('child_process');
 
 const VERSION = "0.1.0";
 const args = process.argv.slice(2);
@@ -32,7 +33,7 @@ Commands:
   status               Display NEXUS runtime status and local environment
   studio [--port N]    Launch the interactive W1™ NEXUS Studio Web UI (default: 8080)
   schemas              List registered W1-CIP 0.1 / 1.1 protocol schemas
-  validate <file.json> Validate a local JSON artifact against W1-CIP schemas
+  validate [file.json] Run pre-flight readiness checks (--json, --strict-native) or validate a JSON artifact
   console [--port N]   Alias for 'studio'
   version, -v          Print version information
   help, -h             Print this help message
@@ -43,7 +44,7 @@ function showStatus() {
   printHeader();
   console.log('\x1b[33m[RUNTIME STATUS]\x1b[0m');
   console.log('  Protocol:          W1-CIP v1.1 (Governed Consensus)');
-  console.log('  License:           Apache License 2.0 (Apache-2.0)');
+  console.log('  License:           Mozilla Public License 2.0 (MPL-2.0)');
   console.log('  Model Matrix:      Credential != Model (Dynamic Discovery)');
   console.log('  Zero-Leak Guard:   Active (Cryptographic secret scrubbing)');
   console.log('  Benchmark Suites:  9 Suites (AutomationBench, OSWorld 2, FrontierMath, etc.)');
@@ -78,12 +79,44 @@ function launchStudio(port = 8080) {
   }
 }
 
+function resolvePythonBin(rootDir) {
+  if (process.env.PYTHON_EXEC) return process.env.PYTHON_EXEC;
+  const venvWin = path.join(rootDir, '.venv_benchmark', 'Scripts', 'python.exe');
+  if (fs.existsSync(venvWin)) return venvWin;
+  const venvPosix = path.join(rootDir, '.venv_benchmark', 'bin', 'python');
+  if (fs.existsSync(venvPosix)) return venvPosix;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function runValidate(extraArgs) {
+  const rootDir = path.resolve(__dirname, '..');
+  const pythonBin = resolvePythonBin(rootDir);
+  const env = Object.assign({}, process.env);
+  const srcPath = path.join(rootDir, 'src');
+  env.PYTHONPATH = env.PYTHONPATH ? `${srcPath}${path.delimiter}${env.PYTHONPATH}` : srcPath;
+  env.PYTHONIOENCODING = 'utf-8';
+
+  const result = spawnSync(pythonBin, ['-m', 'w1cip.preflight_validate', ...extraArgs], {
+    cwd: rootDir,
+    env,
+    stdio: 'inherit',
+  });
+  if (result.error) {
+    console.error(`Failed to execute pre-flight validator via ${pythonBin}: ${result.error.message}`);
+    process.exit(14);
+  }
+  process.exit(typeof result.status === 'number' ? result.status : 1);
+}
+
 switch (command) {
   case 'status':
     showStatus();
     break;
   case 'schemas':
     listSchemas();
+    break;
+  case 'validate':
+    runValidate(args.slice(1));
     break;
   case 'studio':
   case 'console':

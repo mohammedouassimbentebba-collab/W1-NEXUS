@@ -12,15 +12,19 @@
     "bin",
     "studio",
     "c_sandbox",
+    "scripts",
     "index.js",
     "index.d.ts",
     "schemas",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "test": "node bin/w1-nexus.js status",
+    "test": "node bin/w1-nexus.js validate --json",
+    "validate": "node bin/w1-nexus.js validate",
+    "build:native": "python scripts/build_native.py --test",
     "studio": "node bin/w1-nexus.js studio"
   },
   "repository": {

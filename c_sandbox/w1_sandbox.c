@@ -4,7 +4,7 @@
  * Provides aerospace-grade process isolation without artificially constraining
  * AI model reasoning, token budgets, or computational throughput.
  * 
- * Licensed under Apache-2.0
+ * Licensed under MPL-2.0
  */
 
 #include "w1_sandbox.h"
@@ -12,29 +12,86 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef W1_SANDBOX_BUILD_STAMP
+#define W1_SANDBOX_BUILD_STAMP "dev"
+#endif
+
+W1_EXPORT uint32_t w1_sandbox_abi_version(void) {
+    return W1_SANDBOX_ABI_VERSION;
+}
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
 
-static void drain_pipe(HANDLE hPipe, char** pBuffer, size_t* pTotalLen) {
-    if (!hPipe || !pBuffer || !pTotalLen) return;
+/* Default hard capture ceiling (64 MB) to protect parent host RAM from runaway stdout floods */
+#define W1_MAX_CAPTURE_BYTES (64ULL * 1024ULL * 1024ULL)
+
+static wchar_t* utf8_to_wide(const char* str) {
+    if (!str) return NULL;
+    int len = MultiByteToWideChar(CP_UTF8, 0, str, -1, NULL, 0);
+    if (len <= 0) return NULL;
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)len * sizeof(wchar_t));
+    if (!wbuf) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, str, -1, wbuf, len) == 0) {
+        free(wbuf);
+        return NULL;
+    }
+    return wbuf;
+}
+
+static void drain_pipe(
+    HANDLE hPipe,
+    char** pBuffer,
+    size_t* pTotalLen,
+    size_t* pCapacity,
+    size_t max_capture,
+    int32_t* pTruncated
+) {
+    if (!hPipe || !pBuffer || !pTotalLen || !pCapacity) return;
     DWORD bytesAvail = 0;
     while (PeekNamedPipe(hPipe, NULL, 0, NULL, &bytesAvail, NULL) && bytesAvail > 0) {
         char chunk[8192];
         DWORD toRead = (bytesAvail < sizeof(chunk)) ? bytesAvail : sizeof(chunk);
         DWORD bytesRead = 0;
-        if (ReadFile(hPipe, chunk, toRead, &bytesRead, NULL) && bytesRead > 0) {
-            char* new_buf = (char*)realloc(*pBuffer, *pTotalLen + bytesRead + 1);
-            if (new_buf) {
-                *pBuffer = new_buf;
-                memcpy(*pBuffer + *pTotalLen, chunk, bytesRead);
-                *pTotalLen += bytesRead;
-                (*pBuffer)[*pTotalLen] = '\0';
-            }
-        } else {
+        if (!ReadFile(hPipe, chunk, toRead, &bytesRead, NULL) || bytesRead == 0) {
             break;
         }
+
+        /* Keep draining pipe to avoid child deadlock, but enforce capture cap and flag truncation */
+        if (*pTotalLen >= max_capture) {
+            if (pTruncated) *pTruncated = 1;
+            continue;
+        }
+
+        size_t remaining = max_capture - *pTotalLen;
+        size_t copyLen = ((size_t)bytesRead <= remaining) ? (size_t)bytesRead : remaining;
+        if ((size_t)bytesRead > remaining && pTruncated) {
+            *pTruncated = 1;
+        }
+        size_t needed = *pTotalLen + copyLen + 1;
+
+        if (needed > *pCapacity) {
+            size_t new_cap = (*pCapacity < 16384) ? 16384 : (*pCapacity * 2);
+            while (new_cap < needed) {
+                new_cap *= 2;
+            }
+            if (new_cap > max_capture + 1) {
+                new_cap = max_capture + 1;
+            }
+            char* new_buf = (char*)realloc(*pBuffer, new_cap);
+            if (!new_buf) {
+                if (pTruncated) *pTruncated = 1;
+                continue; /* Drop excess on OOM while continuing to drain pipe */
+            }
+            *pBuffer = new_buf;
+            *pCapacity = new_cap;
+        }
+
+        memcpy(*pBuffer + *pTotalLen, chunk, copyLen);
+        *pTotalLen += copyLen;
+        (*pBuffer)[*pTotalLen] = '\0';
     }
 }
 
@@ -47,8 +104,20 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
     res->exit_code = -1;
     res->timed_out = 0;
     res->memory_exceeded = 0;
+    res->truncated = 0;
     res->stdout_buffer = (char*)calloc(1, sizeof(char));
     res->stderr_buffer = (char*)calloc(1, sizeof(char));
+    if (!res->stdout_buffer || !res->stderr_buffer) {
+        if (res->stdout_buffer) free(res->stdout_buffer);
+        if (res->stderr_buffer) free(res->stderr_buffer);
+        free(res);
+        return NULL;
+    }
+    size_t stdout_cap = 1;
+    size_t stderr_cap = 1;
+    size_t max_capture = (config && config->max_capture_bytes > 0 && config->max_capture_bytes <= W1_MAX_CAPTURE_BYTES)
+        ? (size_t)config->max_capture_bytes
+        : (size_t)W1_MAX_CAPTURE_BYTES;
 
     // Security attributes for pipes
     SECURITY_ATTRIBUTES sa;
@@ -97,7 +166,7 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
         SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags |= STARTF_USESTDHANDLES;
@@ -108,17 +177,23 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
 
-    // Command line buffer for CreateProcess
-    char* cmd_buf = _strdup(command);
-    if (!cmd_buf) {
+    // UTF-8 -> UTF-16 conversion for Unicode-safe CreateProcessW (handles paths like 'W1™ NEXUS')
+    wchar_t* wcmd_buf = utf8_to_wide(command);
+    if (!wcmd_buf) {
         CloseHandle(hStdOutRead); CloseHandle(hStdOutWrite);
         CloseHandle(hStdErrRead); CloseHandle(hStdErrWrite);
         if (hJob) CloseHandle(hJob);
+        free(res->stdout_buffer);
+        free(res->stderr_buffer);
         free(res);
         return NULL;
     }
 
-    const char* cwd = (config && config->working_dir && strlen(config->working_dir) > 0) ? config->working_dir : NULL;
+    wchar_t* wcwd = NULL;
+    if (config && config->working_dir && strlen(config->working_dir) > 0) {
+        wcwd = utf8_to_wide(config->working_dir);
+    }
+
     DWORD creation_flags = CREATE_SUSPENDED;
     if (config && config->unconstrained_cpu) {
         creation_flags |= NORMAL_PRIORITY_CLASS;
@@ -126,20 +201,21 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
 
     ULONGLONG t_start = GetTickCount64();
 
-    BOOL created = CreateProcessA(
+    BOOL created = CreateProcessW(
         NULL,
-        cmd_buf,
+        wcmd_buf,
         NULL,
         NULL,
         TRUE,
         creation_flags,
         NULL,
-        cwd,
+        wcwd,
         &si,
         &pi
     );
 
-    free(cmd_buf);
+    free(wcmd_buf);
+    if (wcwd) free(wcwd);
     CloseHandle(hStdOutWrite);
     CloseHandle(hStdErrWrite);
 
@@ -151,8 +227,19 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
         return res;
     }
 
-    if (hJob) {
-        AssignProcessToJobObject(hJob, pi.hProcess);
+    /* Zero-TOCTOU Job containment invariant:
+     * 1. Process was created with CREATE_SUSPENDED (zero user instructions executed).
+     * 2. JOB_OBJECT_LIMIT_BREAKAWAY_OK is NOT set, so child/grandchild processes cannot escape.
+     * 3. Fail-closed: if AssignProcessToJobObject fails, terminate before ResumeThread. */
+    if (!hJob || !AssignProcessToJobObject(hJob, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (hJob) CloseHandle(hJob);
+        CloseHandle(hStdOutRead);
+        CloseHandle(hStdErrRead);
+        res->exit_code = -3;
+        return res;
     }
 
     ResumeThread(pi.hThread);
@@ -165,8 +252,8 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
     size_t total_stderr = 0;
 
     while (1) {
-        drain_pipe(hStdOutRead, &res->stdout_buffer, &total_stdout);
-        drain_pipe(hStdErrRead, &res->stderr_buffer, &total_stderr);
+        drain_pipe(hStdOutRead, &res->stdout_buffer, &total_stdout, &stdout_cap, max_capture, &res->truncated);
+        drain_pipe(hStdErrRead, &res->stderr_buffer, &total_stderr, &stderr_cap, max_capture, &res->truncated);
 
         ULONGLONG current_time = GetTickCount64();
         if (timeout != INFINITE && (current_time - t_start) >= timeout) {
@@ -191,8 +278,8 @@ W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1Sandb
     }
 
     // Final post-execution drain of all remaining bytes
-    drain_pipe(hStdOutRead, &res->stdout_buffer, &total_stdout);
-    drain_pipe(hStdErrRead, &res->stderr_buffer, &total_stderr);
+    drain_pipe(hStdOutRead, &res->stdout_buffer, &total_stdout, &stdout_cap, max_capture, &res->truncated);
+    drain_pipe(hStdErrRead, &res->stderr_buffer, &total_stderr, &stderr_cap, max_capture, &res->truncated);
 
     ULONGLONG t_end = GetTickCount64();
     res->elapsed_ms = (uint64_t)(t_end - t_start);
@@ -241,8 +328,16 @@ W1_EXPORT void w1_sandbox_free_result(W1SandboxResult* result) {
 }
 
 W1_EXPORT char* w1_sandbox_diagnose(void) {
-    const char* json = "{\"platform\":\"windows\",\"backend\":\"win32_job_objects\",\"unconstrained_compute\":true,\"memory_containment\":true,\"forkbomb_guard\":true}";
-    return _strdup(json);
+    char buf[512];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "{\"platform\":\"windows\",\"backend\":\"win32_job_objects\",\"abi_version\":%u,\"build_stamp\":\"%s\",\"toctou_suspended_attach\":true,\"unconstrained_compute\":true,\"memory_containment\":true,\"forkbomb_guard\":true,\"max_capture_bytes\":%llu}",
+        (unsigned)W1_SANDBOX_ABI_VERSION,
+        W1_SANDBOX_BUILD_STAMP,
+        (unsigned long long)W1_MAX_CAPTURE_BYTES
+    );
+    return _strdup(buf);
 }
 
 W1_EXPORT void w1_sandbox_free_string(char* str) {
@@ -257,12 +352,11 @@ W1_EXPORT void w1_sandbox_free_string(char* str) {
 #include <sys/time.h>
 
 W1_EXPORT W1SandboxResult* w1_sandbox_execute(const char* command, const W1SandboxConfig* config) {
-    W1SandboxResult* res = (W1SandboxResult*)calloc(1, sizeof(W1SandboxResult));
-    if (!res) return NULL;
-    res->exit_code = 0;
-    res->stdout_buffer = strdup("");
-    res->stderr_buffer = strdup("");
-    return res;
+    (void)command;
+    (void)config;
+    /* Fail explicitly on POSIX until native fork/exec/rlimit execution is implemented,
+     * allowing native_sandbox.py to fall back safely to Python subprocess execution. */
+    return NULL;
 }
 
 W1_EXPORT void w1_sandbox_free_result(W1SandboxResult* result) {
@@ -273,7 +367,15 @@ W1_EXPORT void w1_sandbox_free_result(W1SandboxResult* result) {
 }
 
 W1_EXPORT char* w1_sandbox_diagnose(void) {
-    return strdup("{\"platform\":\"posix\",\"backend\":\"setrlimit\",\"unconstrained_compute\":true}");
+    char buf[512];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "{\"platform\":\"posix\",\"backend\":\"unimplemented_fallback_to_python\",\"abi_version\":%u,\"build_stamp\":\"%s\",\"native_execute_supported\":false,\"unconstrained_compute\":true}",
+        (unsigned)W1_SANDBOX_ABI_VERSION,
+        W1_SANDBOX_BUILD_STAMP
+    );
+    return strdup(buf);
 }
 
 W1_EXPORT void w1_sandbox_free_string(char* str) {

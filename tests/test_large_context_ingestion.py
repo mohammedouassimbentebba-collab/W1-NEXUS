@@ -126,6 +126,30 @@ class TestLargeContextIngestion(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(ctx.exception.code, 413)
 
+    def test_05_server_survives_after_oversized_413_rejection(self):
+        """Regression C-01: server must not crash with ERR_HTTP_HEADERS_SENT after 413."""
+        time.sleep(0.2)
+        self.assertIsNone(self.proc.poll(), "Studio server crashed after 413 rejection!")
+
+        status_url = f"http://127.0.0.1:{self.test_port}/api/status"
+        with urllib.request.urlopen(status_url, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+        ingest_url = f"http://127.0.0.1:{self.test_port}/api/ingest"
+        req = urllib.request.Request(
+            ingest_url,
+            data=b"POST_413_HEALTH_CHECK_PAYLOAD",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Nexus-Auth-Token": self.test_token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            result = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(result.get("status"), "INGESTED")
+
 
 if __name__ == "__main__":
     unittest.main()

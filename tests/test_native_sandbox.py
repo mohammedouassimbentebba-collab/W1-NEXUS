@@ -1,5 +1,7 @@
 """Unit tests for Native C Aerospace Sandbox Core."""
 
+import os
+import platform
 import unittest
 import sys
 from pathlib import Path
@@ -30,8 +32,8 @@ class NativeSandboxTests(unittest.TestCase):
         self.assertGreater(res.elapsed_ms, 0)
 
     def test_timeout_containment_without_crash(self):
-        # 1-second timeout on a 5-second sleep
-        cmd = "powershell -Command Start-Sleep -Seconds 5"
+        # 1-second timeout on a 5-second sleep (cross-platform Python sleep)
+        cmd = f'"{sys.executable}" -c "import time; time.sleep(5)"'
         res = execute_sandboxed(cmd, timeout_s=1.0)
         self.assertTrue(res.timed_out)
         self.assertEqual(res.exit_code, 124)
@@ -39,11 +41,27 @@ class NativeSandboxTests(unittest.TestCase):
 
     def test_unconstrained_compute_throughput(self):
         # Verify CPU math calculation runs at full hardware speed
-        py_math = "python -c \"import math; print(sum(math.sqrt(i) for i in range(100000)))\""
+        py_math = f'"{sys.executable}" -c "import math; print(sum(math.sqrt(i) for i in range(100000)))"'
         res = execute_sandboxed(py_math, timeout_s=10.0, memory_limit_mb=2048)
         self.assertEqual(res.exit_code, 0)
         self.assertFalse(res.timed_out)
         self.assertGreater(float(res.stdout.strip()), 0)
+
+    def test_large_stdout_capacity_doubling_throughput(self):
+        """Regression H-01: verifies 1MB stdout streams cleanly with O(N) capacity doubling."""
+        py_cmd = f'"{sys.executable}" -c "import sys; sys.stdout.write(\'A\' * 1048576)"'
+        res = execute_sandboxed(py_cmd, timeout_s=10.0)
+        self.assertEqual(res.exit_code, 0)
+        native_disabled = os.environ.get("W1_DISABLE_NATIVE", "").strip().lower() in {"1", "true", "yes"}
+        expected_backend = (
+            "native_c_win32_job"
+            if ("windows" in platform.system().lower() and not native_disabled)
+            else "python_subprocess_fallback"
+        )
+        self.assertEqual(res.backend, expected_backend)
+        self.assertFalse(res.timed_out)
+        self.assertEqual(len(res.stdout), 1048576)
+        self.assertLess(res.elapsed_ms, 3000)
 
 
 if __name__ == "__main__":

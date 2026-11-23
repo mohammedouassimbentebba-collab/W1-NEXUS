@@ -1,7 +1,10 @@
 """Unit tests for W1-CIP native accelerator bridge and fallback mechanisms."""
 
 import unittest
+from unittest.mock import patch
+import w1cip.native_accelerator as na
 from w1cip.native_accelerator import (
+    NativeHashUnavailableError,
     TransactionalState,
     compute_state_hash,
     create_merkle_receipt,
@@ -68,6 +71,43 @@ class TestNativeAccelerator(unittest.TestCase):
         self.assertIn("rust_core_available", status)
         self.assertIn("active_hash_backend", status)
         self.assertIn("active_dag_backend", status)
+
+    def test_ffi_hash_preserves_embedded_nul_bytes(self):
+        """Regression H-05: w1_blake3_hash_bytes must not truncate at embedded NUL bytes."""
+        status = diagnose_native_status()
+        self.assertTrue(status["rust_core_available"], "Rust native core DLL must be loaded")
+        self.assertTrue(
+            hasattr(na._RUST_CORE_LIB, "w1_blake3_hash_bytes"),
+            "Newly compiled DLL must export w1_blake3_hash_bytes",
+        )
+
+        h_def = compute_state_hash(b"abc\x00def")
+        h_xyz = compute_state_hash(b"abc\x00xyz")
+        h_abc = compute_state_hash(b"abc")
+
+        self.assertTrue(h_def.startswith("blake3:"))
+        self.assertTrue(h_xyz.startswith("blake3:"))
+        self.assertNotEqual(h_def, h_xyz)
+        self.assertNotEqual(h_def, h_abc)
+        self.assertNotEqual(h_xyz, h_abc)
+
+    def test_ffi_hash_empty_bytes_matches_blake3_spec(self):
+        """Verifies empty byte slice hashes cleanly to the canonical BLAKE3 empty vector."""
+        h_empty = compute_state_hash(b"")
+        self.assertEqual(
+            h_empty,
+            "blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        )
+
+    def test_fallback_is_explicitly_tagged_and_strict_mode_rejects_switch(self):
+        """Prevents silent BLAKE3 vs SHA-256 digest collision across hosts."""
+        with patch.object(na, "_RUST_CORE_LIB", None):
+            h_fallback = compute_state_hash(b"cross-host-payload", allow_fallback=True)
+            self.assertTrue(h_fallback.startswith("sha256:"))
+            self.assertEqual(len(h_fallback), len("sha256:") + 64)
+
+            with self.assertRaises(NativeHashUnavailableError):
+                compute_state_hash(b"cross-host-payload", allow_fallback=False)
 
 
 if __name__ == "__main__":

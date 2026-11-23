@@ -42,8 +42,8 @@ jobs:
           cargo test --verbose
           cargo build --release --verbose
 
-  python-orchestrator:
-    name: Python Orchestrator (${{ matrix.os }} - Python ${{ matrix.python-version }})
+  dual-path-suite:
+    name: Dual-Path Native & Fallback (${{ matrix.os }} - Py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -55,12 +55,13 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Rust for Native Bridge
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Rust Core for Python Bridge
-        working-directory: crates/w1-cip-core
-        run: cargo build --release
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -73,21 +74,86 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Copy Compiled Rust Core to Python Package
-        shell: pwsh
-        run: |
-          if (Test-Path "crates/w1-cip-core/target/release/w1_cip_core.dll") {
-            Copy-Item "crates/w1-cip-core/target/release/w1_cip_core.dll" "src/w1cip/" -Force
-          } elseif (Test-Path "crates/w1-cip-core/target/release/libw1_cip_core.so") {
-            Copy-Item "crates/w1-cip-core/target/release/libw1_cip_core.so" "src/w1cip/" -Force
-          }
+      - name: Build Native C Sandbox & Rust Core (Unified Script)
+        run: python scripts/build_native.py --test
 
-      - name: Run Core Orchestrator & Native Accelerator Tests
+      # -----------------------------------------------------------------------
+      # PATH 1: NATIVE ACTIVE (allow_fallback=False / --strict-native)
+      # -----------------------------------------------------------------------
+      - name: "[Path 1 - Native] Pre-Flight Validate (--strict-native --json)"
+        run: node bin/w1-nexus.js validate --strict-native --json
+
+      - name: "[Path 1 - Native] Run Full Native, Security, Ingestion & Core Tests"
         run: |
-          python -m unittest tests.test_orchestrator_core tests.test_native_accelerator tests.stress_test_dag_and_state
+          python -m unittest -v \
+            tests.test_preflight_and_hardening \
+            tests.test_native_accelerator \
+            tests.test_native_sandbox \
+            tests.stress_test_dag_and_state \
+            tests.test_orchestrator_core \
+            tests.test_security_audit \
+            tests.test_large_context_ingestion \
+            tests.test_session_store \
+            tests.test_credential_broker
+
+      # -----------------------------------------------------------------------
+      # PATH 2: FORCED FALLBACK (W1_DISABLE_NATIVE=1)
+      # -----------------------------------------------------------------------
+      - name: "[Path 2 - Fallback] Pre-Flight Validate under W1_DISABLE_NATIVE=1"
+        env:
+          W1_DISABLE_NATIVE: "1"
+        run: node bin/w1-nexus.js validate --json
+
+      - name: "[Path 2 - Fallback] Verify --strict-native Fails Closed (Exit 10)"
+        shell: python
+        env:
+          W1_DISABLE_NATIVE: "1"
+        run: |
+          import subprocess, sys
+          res = subprocess.run([sys.executable, "-m", "w1cip.preflight_validate", "--strict-native", "--json"])
+          assert res.returncode == 10, f"Expected fail-closed exit 10, got {res.returncode}"
+
+      - name: "[Path 2 - Fallback] Run Regression Tests under W1_DISABLE_NATIVE=1"
+        env:
+          W1_DISABLE_NATIVE: "1"
+        run: |
+          python -m unittest -v \
+            tests.test_preflight_and_hardening \
+            tests.test_native_sandbox \
+            tests.test_orchestrator_core \
+            tests.test_security_audit \
+            tests.test_large_context_ingestion
+
+  non-ascii-path-build:
+    name: Non-ASCII Path Build Guard (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout into Non-ASCII Path (W1™ NEXUS)
+        uses: actions/checkout@v4
+        with:
+          path: "W1™ NEXUS"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Package & Build Native inside Non-ASCII Path
+        working-directory: "W1™ NEXUS"
+        run: |
+          pip install -e .
+          python scripts/build_native.py --test
+          python -m w1cip.preflight_validate --strict-native --json
 
   node-cli:
-    name: Node.js CLI & Studio Runtime (${{ matrix.os }})
+    name: Node.js CLI & Studio Syntax (${{ matrix.os }} - Node ${{ matrix.node-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -104,7 +170,10 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Verify CLI Entrypoint
+      - name: Verify JS Syntax & CLI Entrypoint
         run: |
+          node --check bin/w1-nexus.js
+          node --check studio/server.js
+          node --check studio/public/app.js
           node bin/w1-nexus.js status
           node bin/w1-nexus.js --help

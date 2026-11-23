@@ -4,7 +4,7 @@
  * High-performance, zero-dependency Node.js server powering the interactive
  * W1-CIP multi-model governance, live DAG visualization, and benchmark analytics.
  * 
- * Licensed under Apache-2.0
+ * Licensed under MPL-2.0
  */
 
 const http = require('http');
@@ -44,6 +44,28 @@ function applySecurityHeaders(res) {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'");
+}
+
+// Explicit allowlist of non-secret OS & Python runtime variables for sandboxed child processes
+const SAFE_ENV_KEYS = [
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'WINDIR',
+  'TEMP', 'TMP', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME',
+  'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'OS',
+  'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+  'PYTHONPATH', 'VIRTUAL_ENV', 'PYTHONHOME', 'PYTHONIOENCODING', 'PYTHONUTF8',
+  'LANG', 'LC_ALL',
+];
+
+function buildSafeEnv() {
+  const safe = {};
+  for (const key of SAFE_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      safe[key] = process.env[key];
+    }
+  }
+  if (!safe.PYTHONIOENCODING) safe.PYTHONIOENCODING = 'utf-8';
+  if (!safe.PYTHONUTF8) safe.PYTHONUTF8 = '1';
+  return safe;
 }
 
 // Active SSE client connections
@@ -121,10 +143,16 @@ function serveStatic(req, res, pathname) {
 }
 
 const server = http.createServer((req, res) => {
-  const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = reqUrl.pathname;
-
   applySecurityHeaders(res);
+
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request: Invalid URL or Host header');
+  }
+  const pathname = reqUrl.pathname;
 
   // Reject DNS-rebinding / foreign Host headers before anything else
   if (!isAllowedHost(req.headers.host, server.address() ? server.address().port : PORT)) {
@@ -184,22 +212,23 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify(statusData, null, 2));
   }
 
-  // 2. API: /api/benchmarks
+  // 2. API: /api/benchmarks (Non-blocking async file read)
   if (pathname === '/api/benchmarks' && req.method === 'GET') {
     const benchPath = path.join(ROOT_DIR, 'data', 'nexus_empirical_benchmark_campaign.json');
-    if (fs.existsSync(benchPath)) {
-      try {
-        const raw = fs.readFileSync(benchPath, 'utf8');
+    fs.promises.readFile(benchPath, 'utf8')
+      .then(raw => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(raw);
-      } catch (e) {
+        res.end(raw);
+      })
+      .catch(err => {
+        if (err && err.code === 'ENOENT') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Benchmark data not found' }));
+        }
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: e.message }));
-      }
-    } else {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'Benchmark data not found' }));
-    }
+        res.end(JSON.stringify({ error: err ? err.message : 'Failed to read benchmark data' }));
+      });
+    return;
   }
 
   // 3. API: /api/dag
@@ -265,13 +294,22 @@ const server = http.createServer((req, res) => {
     }
 
     let body = '';
-    req.on('data', chunk => { 
-      body += chunk; 
-      if (body.length > MAX_PAYLOAD_BYTES) {
-        req.destroy(); // Protect against payload size DoS beyond 32MB envelope
+    let bodyBytes = 0;
+    let bodyAborted = false;
+    req.on('data', chunk => {
+      if (bodyAborted) return;
+      bodyBytes += chunk.length;
+      if (bodyBytes > MAX_PAYLOAD_BYTES) {
+        bodyAborted = true;
+        res.writeHead(413, { 'Content-Type': 'application/json', 'Connection': 'close' });
+        res.end(JSON.stringify({ error: `Payload too large. Exceeds limit of ${MAX_PAYLOAD_BYTES} bytes.` }));
+        req.resume();
+        return;
       }
+      body += chunk.toString('utf8');
     });
     req.on('end', () => {
+      if (bodyAborted || res.writableEnded) return;
       try {
         const payload = JSON.parse(body || '{}');
         const command = String(payload.command || 'echo W1-NEXUS_STUDIO_DISPATCH').trim();
@@ -292,13 +330,33 @@ const server = http.createServer((req, res) => {
         const pyScript = "import sys, json; sys.path.insert(0, 'src'); from w1cip.native_sandbox import execute_sandboxed; res = execute_sandboxed(sys.argv[1], timeout_s=10.0); print(json.dumps({'exit_code': res.exit_code, 'stdout': res.stdout, 'stderr': res.stderr, 'elapsed_ms': res.elapsed_ms, 'backend': res.backend}))";
 
         activeExecutions++;
-        const pyProc = spawn(PYTHON_BIN, ['-c', pyScript, command], { cwd: ROOT_DIR });
-        pyProc.on('close', () => { activeExecutions--; });
+        let settled = false;
+        const finish = (statusCode, resultObj, broadcast = false) => {
+          if (settled) return;
+          settled = true;
+          activeExecutions = Math.max(0, activeExecutions - 1);
+          if (broadcast) {
+            broadcastEvent('execution_result', resultObj);
+          }
+          if (!res.writableEnded) {
+            res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(resultObj));
+          }
+        };
+
+        const pyProc = spawn(PYTHON_BIN, ['-c', pyScript, command], {
+          cwd: ROOT_DIR,
+          env: buildSafeEnv(),
+        });
         let out = '';
         let errOut = '';
 
         pyProc.stdout.on('data', d => { out += d.toString(); });
         pyProc.stderr.on('data', d => { errOut += d.toString(); });
+
+        pyProc.on('error', err => {
+          finish(500, { error: `Sandbox launcher failed: ${err.message}` }, false);
+        });
 
         pyProc.on('close', code => {
           let parsedResult = { exit_code: code, stdout: out, stderr: errOut, backend: 'node_spawn' };
@@ -306,14 +364,13 @@ const server = http.createServer((req, res) => {
             parsedResult = JSON.parse(out.trim());
           } catch (e) {}
 
-          broadcastEvent('execution_result', parsedResult);
-
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(parsedResult));
+          finish(200, parsedResult, true);
         });
       } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+        if (!res.writableEnded) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err.message }));
+        }
       }
     });
     return;
@@ -329,17 +386,23 @@ const server = http.createServer((req, res) => {
     const tStart = Date.now();
     const hash = crypto.createHash('sha256');
     let totalBytes = 0;
+    let aborted = false;
 
     req.on('data', chunk => {
+      if (aborted) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_PAYLOAD_BYTES) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: `Payload too large. Exceeds limit of ${MAX_PAYLOAD_BYTES} bytes.` }));
+        aborted = true;
+        res.writeHead(413, { 'Content-Type': 'application/json', 'Connection': 'close' });
+        res.end(JSON.stringify({ error: `Payload too large. Exceeds limit of ${MAX_PAYLOAD_BYTES} bytes.` }));
+        req.resume();
+        return;
       }
       hash.update(chunk);
     });
 
     req.on('end', () => {
+      if (aborted || res.writableEnded) return;
       const elapsedMs = Math.max(1, Date.now() - tStart);
       const digest = hash.digest('hex');
       const estimatedTokens = Math.round(totalBytes / 4);

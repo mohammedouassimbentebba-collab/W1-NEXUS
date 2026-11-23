@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MPL_2.0-blue.svg" alt="License: MPL-2.0"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg?logo=python&logoColor=white" alt="Python 3.11+"/></a>
   <a href="crates/w1-cip-core"><img src="https://img.shields.io/badge/Rust_Core-1.85+-orange.svg?logo=rust&logoColor=white" alt="Rust Core"/></a>
   <a href="https://github.com/mohammedouassimbentebba-collab/W1-NEXUS/actions/workflows/ci.yml"><img src="https://github.com/mohammedouassimbentebba-collab/W1-NEXUS/actions/workflows/ci.yml/badge.svg" alt="CI Status"/></a>
@@ -53,8 +53,7 @@ Modern AI architectures suffer from three fundamental limitations:
 W1™ NEXUS operates across four tightly-integrated architectural layers:
 
 ### Layer 1: Identity, Credential & Dynamic Discovery Fabric
-- **The $\mathbf{Credential 
-eq Model}$ Paradigm**: Establishes complete architectural separation between authentication secrets, transport endpoints, and model capabilities.
+- **The $\mathbf{Credential \neq Model}$ Paradigm**: Establishes complete architectural separation between authentication secrets, transport endpoints, and model capabilities.
 - **Dynamic Matrix Discovery**: Probes credentials against catalog visibility, live non-streaming inference, streaming token delivery, and structured tool calling.
 - **Zero-Leak Secret Scrubber**: Cryptographically sanitizes raw credentials, tokens, and headers across memory buffers, telemetry streams, and persistent JSONL ledgers.
 

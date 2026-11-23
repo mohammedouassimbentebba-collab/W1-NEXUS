@@ -34,6 +34,7 @@ class TestSecurityAudit(unittest.TestCase):
         env["PORT"] = str(cls.test_port)
         env["HOST"] = "127.0.0.1"
         env["NEXUS_STUDIO_TOKEN"] = cls.test_token
+        env["AGENTROUTER_API_KEY"] = "sk-dummy-secret-must-not-leak-to-child"
 
         server_js = PROJECT_ROOT / "studio" / "server.js"
         cls.proc = subprocess.Popen(
@@ -193,8 +194,103 @@ class TestSecurityAudit(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         data = json.loads(body)
-        self.assertEqual(data.get("backend"), "native_c_win32_job")
+        self.assertIn(data.get("backend"), ("native_c_win32_job", "python_subprocess_fallback"))
         self.assertNotIn("\nPWNED", data.get("stdout", ""))
+
+    def test_13_malformed_host_header_does_not_crash_server(self):
+        """Regression C-01: malformed Host header must return 400/421 and keep server alive."""
+        import socket
+        with socket.create_connection(("127.0.0.1", self.test_port), timeout=5) as sock:
+            sock.sendall(b"GET /api/status HTTP/1.1\r\nHost: invalid host!@#\r\nConnection: close\r\n\r\n")
+            raw_resp = sock.recv(4096).decode("utf-8", errors="replace")
+        self.assertTrue(
+            raw_resp.startswith("HTTP/1.1 400") or raw_resp.startswith("HTTP/1.1 421"),
+            f"Expected 400 or 421, got: {raw_resp[:100]}",
+        )
+        # Prove server process is still alive and serving valid requests
+        self.assertIsNone(self.proc.poll())
+        status, _, _ = self._raw("GET", "/api/status")
+        self.assertEqual(status, 200)
+
+    def test_14_sandbox_child_does_not_inherit_secrets_in_env(self):
+        """Regression C-02 (safeEnv): sandboxed commands must not see studio token or API keys."""
+        cmd = (
+            'python -c "import os; '
+            'print(\'TOK=\', os.environ.get(\'NEXUS_STUDIO_TOKEN\')); '
+            'print(\'API=\', os.environ.get(\'AGENTROUTER_API_KEY\')); '
+            'print(\'ENC=\', os.environ.get(\'PYTHONIOENCODING\'))"'
+        )
+        status, body, _ = self._raw(
+            "POST", "/api/execute",
+            headers={"Content-Type": "application/json", "X-Nexus-Auth-Token": self.test_token},
+            body=json.dumps({"command": cmd}),
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data.get("exit_code"), 0)
+        stdout = data.get("stdout", "")
+        self.assertNotIn(self.test_token, stdout)
+        self.assertNotIn("sk-dummy-secret", stdout)
+        self.assertIn("TOK= None", stdout)
+        self.assertIn("API= None", stdout)
+        self.assertIn("ENC= utf-8", stdout)
+
+    def test_15_missing_python_exec_does_not_crash_or_lockout(self):
+        """Regression H-03: spawn ENOENT must return 500, keep server alive, and never leak activeExecutions."""
+        broken_port = 8897
+        broken_token = "test-broken-launcher-token-999"
+        env = dict(os.environ)
+        env["PORT"] = str(broken_port)
+        env["HOST"] = "127.0.0.1"
+        env["NEXUS_STUDIO_TOKEN"] = broken_token
+        env["PYTHON_EXEC"] = "nonexistent_python_binary_xyz_999"
+
+        proc = subprocess.Popen(
+            ["node", str(PROJECT_ROOT / "studio" / "server.js")],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            time.sleep(0.8)
+            import http.client
+            # Send 3 consecutive requests (> MAX_CONCURRENT_EXEC=2) to verify no 429 permanent lockout
+            for i in range(3):
+                conn = http.client.HTTPConnection("127.0.0.1", broken_port, timeout=5)
+                conn.request(
+                    "POST", "/api/execute",
+                    body=json.dumps({"command": "echo test"}),
+                    headers={
+                        "Host": f"127.0.0.1:{broken_port}",
+                        "Content-Type": "application/json",
+                        "X-Nexus-Auth-Token": broken_token,
+                    },
+                )
+                resp = conn.getresponse()
+                resp_body = resp.read().decode("utf-8", errors="replace")
+                conn.close()
+                self.assertEqual(resp.status, 500, f"Attempt {i+1}: expected 500, got {resp.status} ({resp_body})")
+            # Server must still be alive
+            self.assertIsNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+
+    def test_16_benchmarks_endpoint_async_returns_valid_json(self):
+        """Verifies async /api/benchmarks serves valid JSON without error."""
+        status, body, _ = self._raw("GET", "/api/benchmarks")
+        self.assertIn(status, [200, 404])
+        parsed = json.loads(body)
+        self.assertIsInstance(parsed, dict)
+
+    def test_17_frontend_app_js_uses_safe_dom_instead_of_innerhtml(self):
+        """Regression H-04: studio/public/app.js must not use innerHTML sinks."""
+        app_js = (PROJECT_ROOT / "studio" / "public" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn(".innerHTML", app_js)
+        self.assertIn("document.createElement('tr')", app_js)
+        self.assertIn(".textContent =", app_js)
 
 
 if __name__ == "__main__":

@@ -90,7 +90,7 @@ async function loadDAG() {
 }
 
 function renderSVG_DAG(svg, data) {
-  svg.innerHTML = ''; // Clear existing elements
+  svg.replaceChildren(); // Clear existing elements safely without innerHTML
 
   const nodes = data.nodes || [];
   const edges = data.edges || [];
@@ -197,7 +197,7 @@ async function loadBenchmarks() {
     const modeB = data.mode_b_governed || [];
     const modeC = data.mode_c_collaborative || [];
 
-    const rows = [];
+    const fragment = document.createDocumentFragment();
 
     // Map tasks
     const tasks = [
@@ -211,12 +211,12 @@ async function loadBenchmarks() {
       const recB = modeB.find(r => r.task_id === t.id) || {};
       const recC = modeC.find(r => r.task_id === t.id) || {};
 
-      rows.push(createBenchRow(t.name, 'Mode A (Raw)', recA.score, recA.latency_ms, recA.total_tokens, recA.merkle_blake3));
-      rows.push(createBenchRow(t.name, 'Mode B (Governed)', recB.score, recB.latency_ms, recB.total_tokens, recB.combined_root_blake3));
-      rows.push(createBenchRow(t.name, 'Mode C (Swarm)', recC.score, recC.latency_ms, recC.total_tokens, recC.consensus_merkle_root_blake3));
+      fragment.appendChild(createBenchRow(t.name, 'Mode A (Raw)', recA.score, recA.latency_ms, recA.total_tokens, recA.merkle_blake3));
+      fragment.appendChild(createBenchRow(t.name, 'Mode B (Governed)', recB.score, recB.latency_ms, recB.total_tokens, recB.combined_root_blake3));
+      fragment.appendChild(createBenchRow(t.name, 'Mode C (Swarm)', recC.score, recC.latency_ms, recC.total_tokens, recC.consensus_merkle_root_blake3));
     });
 
-    tbody.innerHTML = rows.join('');
+    tbody.replaceChildren(fragment);
   } catch (err) {
     console.error('[Benchmark Load Error]:', err);
   }
@@ -225,20 +225,39 @@ async function loadBenchmarks() {
 function createBenchRow(taskName, mode, score, latency, tokens, hash) {
   const badgeClass = score >= 90 ? 'badge-success' : (score > 0 ? 'badge-warning' : 'badge-danger');
   const scoreText = (score !== undefined) ? `${score}%` : 'N/A';
-  const latencyText = latency ? `${latency.toFixed(0)} ms` : '—';
-  const tokensText = tokens ? tokens.toLocaleString() : '—';
-  const hashText = hash ? `${hash.substring(0, 16)}...` : '—';
+  const latencyText = (typeof latency === 'number' && Number.isFinite(latency)) ? `${latency.toFixed(0)} ms` : '—';
+  const tokensText = (typeof tokens === 'number' && Number.isFinite(tokens)) ? tokens.toLocaleString() : '—';
+  const hashText = hash ? `${String(hash).substring(0, 16)}...` : '—';
 
-  return `
-    <tr>
-      <td><strong>${taskName}</strong></td>
-      <td>${mode}</td>
-      <td><span class="badge ${badgeClass}">${scoreText}</span></td>
-      <td>${latencyText}</td>
-      <td>${tokensText}</td>
-      <td><code>${hashText}</code></td>
-    </tr>
-  `;
+  const tr = document.createElement('tr');
+
+  const tdTask = document.createElement('td');
+  const strong = document.createElement('strong');
+  strong.textContent = String(taskName);
+  tdTask.appendChild(strong);
+
+  const tdMode = document.createElement('td');
+  tdMode.textContent = String(mode);
+
+  const tdScore = document.createElement('td');
+  const badge = document.createElement('span');
+  badge.className = `badge ${badgeClass}`;
+  badge.textContent = scoreText;
+  tdScore.appendChild(badge);
+
+  const tdLatency = document.createElement('td');
+  tdLatency.textContent = latencyText;
+
+  const tdTokens = document.createElement('td');
+  tdTokens.textContent = tokensText;
+
+  const tdHash = document.createElement('td');
+  const code = document.createElement('code');
+  code.textContent = hashText;
+  tdHash.appendChild(code);
+
+  tr.append(tdTask, tdMode, tdScore, tdLatency, tdTokens, tdHash);
+  return tr;
 }
 
 // -----------------------------------------------------------------------------

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-EXPECTED_SANDBOX_ABI_VERSION = 2
+EXPECTED_SANDBOX_ABI_VERSION = 3
 DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024 * 1024  # 64 MB
 
 
@@ -55,6 +55,7 @@ class _W1SandboxConfigStruct(ctypes.Structure):
         ("unconstrained_cpu", ctypes.c_int32),
         ("working_dir", ctypes.c_char_p),
         ("max_capture_bytes", ctypes.c_uint64),
+        ("drop_privileges", ctypes.c_int32),
     ]
 
 
@@ -178,6 +179,7 @@ def execute_sandboxed(
     max_processes: int = 32,      # Prevents fork-bombs while allowing threads & sub-processes
     working_dir: Optional[str] = None,
     max_capture_bytes: int = 0,   # 0 = default 64MB ceiling
+    drop_privileges: bool = True, # Low Integrity (Win32) / seccomp+NO_NEW_PRIVS (Linux)
 ) -> SandboxExecutionResult:
     """Executes a command safely under native Win32/POSIX containment.
 
@@ -192,6 +194,7 @@ def execute_sandboxed(
         cfg.unconstrained_cpu = 1  # Full unthrottled CPU priority
         cfg.working_dir = working_dir.encode("utf-8") if working_dir else None
         cfg.max_capture_bytes = int(max_capture_bytes) if max_capture_bytes > 0 else 0
+        cfg.drop_privileges = 1 if drop_privileges else 0
 
         cmd_bytes = command.encode("utf-8")
         raw_res_ptr = _C_SANDBOX_LIB.w1_sandbox_execute(cmd_bytes, ctypes.byref(cfg))
@@ -200,6 +203,13 @@ def execute_sandboxed(
                 res = raw_res_ptr.contents
                 stdout_str = (res.stdout_buffer or b"").decode("utf-8", errors="replace")
                 stderr_str = (res.stderr_buffer or b"").decode("utf-8", errors="replace")
+                sys_name = platform.system().lower()
+                if "windows" in sys_name:
+                    backend_name = "native_c_win32_job"
+                elif "linux" in sys_name:
+                    backend_name = "native_c_posix_seccomp"
+                else:
+                    backend_name = "native_c_posix_rlimit"
                 return SandboxExecutionResult(
                     exit_code=int(res.exit_code),
                     timed_out=bool(res.timed_out),
@@ -208,7 +218,7 @@ def execute_sandboxed(
                     elapsed_ms=int(res.elapsed_ms),
                     stdout=stdout_str,
                     stderr=stderr_str,
-                    backend="native_c_win32_job" if platform.system().lower() == "windows" else "native_c_posix",
+                    backend=backend_name,
                     truncated=bool(res.truncated),
                 )
             finally:

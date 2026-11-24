@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MPL_2.0-blue.svg" alt="License: MPL-2.0"/></a>
+  <img src="https://img.shields.io/badge/Release-v1.0.0--hardened-10B981.svg" alt="Release: v1.0.0-hardened"/>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg?logo=python&logoColor=white" alt="Python 3.11+"/></a>
   <a href="crates/w1-cip-core"><img src="https://img.shields.io/badge/Rust_Core-1.85+-orange.svg?logo=rust&logoColor=white" alt="Rust Core"/></a>
   <a href="https://github.com/mohammedouassimbentebba-collab/W1-NEXUS/actions/workflows/ci.yml"><img src="https://github.com/mohammedouassimbentebba-collab/W1-NEXUS/actions/workflows/ci.yml/badge.svg" alt="CI Status"/></a>
@@ -89,19 +90,28 @@ $$\mathbf{GoalContract} \longrightarrow \mathbf{TeamPlan} \longrightarrow \mathb
 
 ---
 
-## 🦀 Native Rust Systems Acceleration Core (`crates/w1-cip-core`)
+## 🦀 Native Rust Core, Dual-Platform C Sandbox & Production Hardening (`v1.0.0-hardened`)
 
-To satisfy aerospace-grade deterministic execution (**DO-178C Level A** inspired safety), W1™ NEXUS is backed by a native 64-bit systems accelerator implemented in Rust:
+To satisfy aerospace-grade deterministic execution (**DO-178C Level A** inspired safety), **W1™ NEXUS `v1.0.0-hardened`** combines a native 64-bit Rust acceleration core (`crates/w1-cip-core`, ABI v2), a dual-platform OS privilege-isolation C sandbox (`c_sandbox/w1_sandbox.c`, ABI v3), and an $O(1)$ incremental `SessionStore` engine:
 
-- **Sub-Microsecond Cryptographic Ledger**: Employs hardware-accelerated **BLAKE3** SIMD tree hashing (~141,000 ops/sec) to generate tamper-evident Merkle receipts for every `GoalContract` and `Evidence` block.
-- **Topological Acyclicity Invariance**: Enforces strict acyclic execution DAGs via Rust **Petgraph**. Evaluates thousands of randomized graphs with 100% ground-truth cycle detection accuracy (zero false positives/negatives).
-- **Copy-on-Write (CoW) State Safety**: Provides thread-safe transactional snapshotting and $O(1)$ atomic rollbacks upon constraint regression.
+- **Binary-Safe Cryptographic Ledger (`blake3:` / `sha256:`)**: Hardware-accelerated Rust **BLAKE3** (`w1_blake3_hash_bytes` with explicit length passing — zero NUL-truncation) and explicit algorithm-tagged digests (`blake3:` vs `sha256:`) preventing silent cross-host hash collisions.
+- **Topological Acyclicity & Atomic Rollback**: Enforces strict acyclic execution DAGs via Rust **Petgraph** and single-lock atomic Copy-on-Write (CoW) `TransactionalState` rollbacks with zero race conditions.
+- **Dual-Platform OS Privilege Isolation (`c_sandbox`)**:
+  - **Windows (`win32_job_objects`)**: `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + **Low Mandatory Integrity (`S-1-16-4096`)** + `CreateProcessAsUserW(CREATE_SUSPENDED | CREATE_NO_WINDOW)` attached to a **Win32 Job Object** before `ResumeThread` (Zero-TOCTOU, Fail-Closed, `NO_WRITE_UP` enforcement against Medium/High host paths).
+  - **Linux (`posix_fork_seccomp`)**: Strictly `async-signal-safe` `fork`/`execve` + `setpgid` + clamped `setrlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_CORE=0`) + `PR_SET_NO_NEW_PRIVS` + pre-built `seccomp-bpf` syscall filter returning `EPERM` on `ptrace`, `mount`, `umount2`, `bpf`, `kexec_load`, `init_module`, `finit_module`, `reboot`, `userfaultfd`, and `keyctl`.
+  - **Capture & Watchdog Safety**: $O(N)$ capacity-doubling pipe draining capped at 64 MiB with explicit `truncated` signaling and process-tree kill on timeout (`exit_code = 124`).
+- **$O(1)$ Incremental `SessionStore` & Fast Startup**: Incremental state transitions + Delta UPSERT + periodic Snapshot Checkpoints with automatic legacy SQLite migration backfill, paired with PEP 562 lazy imports (`import w1cip` in `<20ms`).
+- **Hardened Studio Server (`studio/server.js`)**: DNS-rebinding Host validation, constant-time `X-Nexus-Auth-Token` verification, allowlisted `safeEnv` child process isolation, CSP/XSS-safe DOM rendering, live `/api/status` diagnostics, and live `SessionStore`-backed `/api/dag`.
 
 ```bash
-# Build the native Rust acceleration core locally
-cd crates/w1-cip-core
-cargo test --verbose
-cargo build --release
+# 1. Build & self-test both native libraries (handles non-ASCII workspace paths automatically)
+python scripts/build_native.py --test
+
+# 2. Run Pre-Flight Production Readiness Verification (strict native ABI + stamp + sandbox + crypto + DAG + MPL-2.0)
+node bin/w1-nexus.js validate --strict-native
+
+# 3. Verify Dual-Path Fallback Mode (W1_DISABLE_NATIVE=1)
+W1_DISABLE_NATIVE=1 node bin/w1-nexus.js validate --json
 ```
 
 ---
@@ -215,14 +225,18 @@ source .venv/bin/activate
 # 3. Install NEXUS in editable development mode
 pip install -e .
 
-# 4. Set up environment variables
+# 4. Build native C sandbox & Rust acceleration core and verify pre-flight readiness
+python scripts/build_native.py --test
+node bin/w1-nexus.js validate --strict-native
+
+# 5. Set up environment variables
 cp .env.example .env
 # Edit .env with your provider credentials (e.g., NVIDIA_API_KEY)
 
-# 5. Run model discovery
+# 6. Run model discovery
 nexus discover --provider nvidia
 
-# 6. Run the benchmark evaluation suite
+# 7. Run the benchmark evaluation suite
 nexus benchmark --models kimi,deepseek,muse --mode C
 ```
 
@@ -278,8 +292,10 @@ W1-NEXUS/
 │   ├── nexus_demo.gif               # Animated terminal recording
 │   ├── w1_cip_architecture.svg      # Full 4-layer protocol state machine
 │   └── benchmark_matrix_chart.svg   # 12-Class Failure Taxonomy Architecture Matrix
-├── bin/                             # Node.js CLI executable
+├── bin/                             # Node.js CLI executable (`status`, `validate`, `studio`)
 │   └── w1-nexus.js                  # Cross-platform CLI runner
+├── c_sandbox/                       # Dual-platform native C sandbox (Win32 Low-IL / Linux seccomp-bpf)
+├── crates/w1-cip-core/              # Native Rust BLAKE3, Petgraph DAG & CoW TransactionalState core
 ├── benchmarks/                      # 9 Standardized benchmark harnesses
 │   ├── automationbench/             # Multi-step tool workflows
 │   ├── exploitbench/                # Security analysis tasks
@@ -288,22 +304,29 @@ W1-NEXUS/
 │   └── osworld2/                    # OS navigation & UI automation
 ├── data/                            # Availability matrices and evaluation archives
 ├── docs/                            # Deep technical architecture specifications
-├── schemas/w1-cip/0.1/              # 18 JSON Schemas for W1-CIP entities
-├── src/w1cip/                       # Core Python engine & W1-CIP runtime
+├── schemas/w1-cip/0.1/              # 20 JSON Schemas for W1-CIP entities
+├── scripts/                         # Unified native build automation (`build_native.py`)
+├── studio/                          # Hardened Node.js Studio Server & live DAG/Sandbox UI
+├── src/w1cip/                       # Core Python engine & W1-CIP runtime (PEP 562 lazy loading)
 │   ├── benchmark_core/              # Model adapters, meters, failure taxonomy
 │   ├── brand_assets/                # Official icons, splashes, and SVG emblems
 │   ├── desktop_assets/              # Web & desktop console UI
 │   ├── capacity_router.py           # Multi-credential capacity routing
 │   ├── credential_broker.py         # Multi-account credential isolation
+│   ├── native_accelerator.py        # Rust FFI bridge with explicit algorithm tagging
+│   ├── native_sandbox.py            # C Sandbox ABI v3 bridge + safe process-tree fallback
+│   ├── preflight_validate.py        # Pre-flight validation engine (`validate --strict-native`)
+│   ├── session_store.py             # O(1) incremental SQLite store + snapshot checkpoints
 │   ├── orchestrator.py              # W1-CIP multi-model consensus coordinator
 │   └── validation.py                # Schema and contract validators
-├── tests/                           # Comprehensive test suite (23/23 passing)
+├── tests/                           # Comprehensive Dual-Path test suite (zero ResourceWarnings)
 ├── .env.example                     # Clean template for credentials
-├── .gitignore                       # Rigorous ignore rules (zero-leak)
+├── .gitignore                       # Rigorous ignore rules (zero-leak & zero binary tracking)
 ├── LICENSE                          # Mozilla Public License Version 2.0
 ├── NOTICE                           # Attribution & copyright notices
-├── package.json                     # NPM package configuration
-├── pyproject.toml                   # Python package build definition (PEP 621)
+├── THIRD_PARTY_NOTICES.md           # Third-party crate & package license attributions
+├── package.json                     # NPM package configuration (MPL-2.0)
+├── pyproject.toml                   # Python package build definition (PEP 621, MPL-2.0)
 └── uv.lock                          # Deterministic dependency lock
 ```
 

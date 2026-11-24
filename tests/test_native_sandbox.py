@@ -53,11 +53,15 @@ class NativeSandboxTests(unittest.TestCase):
         res = execute_sandboxed(py_cmd, timeout_s=10.0)
         self.assertEqual(res.exit_code, 0)
         native_disabled = os.environ.get("W1_DISABLE_NATIVE", "").strip().lower() in {"1", "true", "yes"}
-        expected_backend = (
-            "native_c_win32_job"
-            if ("windows" in platform.system().lower() and not native_disabled)
-            else "python_subprocess_fallback"
-        )
+        sys_name = platform.system().lower()
+        if native_disabled:
+            expected_backend = "python_subprocess_fallback"
+        elif "windows" in sys_name:
+            expected_backend = "native_c_win32_job"
+        elif "linux" in sys_name:
+            expected_backend = "native_c_posix_seccomp"
+        else:
+            expected_backend = "python_subprocess_fallback"
         self.assertEqual(res.backend, expected_backend)
         self.assertFalse(res.timed_out)
         self.assertEqual(len(res.stdout), 1048576)

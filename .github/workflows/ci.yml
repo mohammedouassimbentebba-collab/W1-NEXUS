@@ -85,7 +85,8 @@ jobs:
 
       - name: "[Path 1 - Native] Run Full Native, Security, Ingestion & Core Tests"
         run: |
-          python -m unittest -v \
+          python -W error::ResourceWarning -m unittest -v \
+            tests.test_batch4_architecture \
             tests.test_preflight_and_hardening \
             tests.test_native_accelerator \
             tests.test_native_sandbox \
@@ -117,7 +118,8 @@ jobs:
         env:
           W1_DISABLE_NATIVE: "1"
         run: |
-          python -m unittest -v \
+          python -W error::ResourceWarning -m unittest -v \
+            tests.test_batch4_architecture \
             tests.test_preflight_and_hardening \
             tests.test_native_sandbox \
             tests.test_orchestrator_core \

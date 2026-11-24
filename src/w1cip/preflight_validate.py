@@ -130,8 +130,15 @@ def _check_sandbox_readiness() -> dict[str, Any]:
     warnings: list[str] = []
 
     is_windows = "windows" in platform.system().lower()
-    if is_windows and diag.get("native_available") and not diag.get("toctou_suspended_attach"):
-        errors.append("Win32 sandbox missing TOCTOU suspended-attach guarantee.")
+    is_linux = "linux" in platform.system().lower()
+    if is_windows and diag.get("native_available"):
+        if not diag.get("toctou_suspended_attach"):
+            errors.append("Win32 sandbox missing TOCTOU suspended-attach guarantee.")
+        if not diag.get("privilege_drop_supported"):
+            errors.append("Win32 sandbox missing Low-Integrity privilege-drop guarantee.")
+    if is_linux and diag.get("native_available") and diag.get("native_execute_supported"):
+        if not diag.get("privilege_drop_supported"):
+            errors.append("Linux sandbox missing PR_SET_NO_NEW_PRIVS / seccomp-bpf guarantee.")
 
     probe_cmd = f'"{sys.executable}" -c "print(\'W1_VALIDATE_PROBE_OK\')"'
     probe = execute_sandboxed(probe_cmd, timeout_s=8.0)
@@ -156,6 +163,7 @@ def _check_sandbox_readiness() -> dict[str, Any]:
         "ok": len(errors) == 0,
         "exit_code": EXIT_OK if not errors else EXIT_SANDBOX_FAILURE,
         "backend": probe.backend,
+        "privilege_drop_supported": bool(diag.get("privilege_drop_supported", False)),
         "probe_elapsed_ms": probe.elapsed_ms,
         "probe_truncated": probe.truncated,
         "warnings": warnings,
@@ -390,7 +398,10 @@ def _print_human_report(report: dict[str, Any]) -> None:
                 f"c_sandbox={cs.get('backend')} (abi={cs.get('abi_version')}, stamp={cs.get('build_stamp')}, stale={cs.get('stale_binary')})"
             )
         elif check["name"] == "sandbox_readiness":
-            detail = f"backend={check['backend']} probe={check['probe_elapsed_ms']}ms truncated={check['probe_truncated']}"
+            detail = (
+                f"backend={check['backend']} priv_drop={check.get('privilege_drop_supported')} "
+                f"probe={check['probe_elapsed_ms']}ms truncated={check['probe_truncated']}"
+            )
         elif check["name"] == "cryptographic_integrity":
             detail = f"algorithm={check.get('algorithm')} backend={check.get('backend')} nul_safe={check.get('binary_nul_safe')}"
         elif check["name"] == "dag_and_orchestrator":

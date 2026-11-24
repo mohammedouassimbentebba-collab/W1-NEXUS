@@ -19,10 +19,31 @@ from typing import Any, Callable, Iterable
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 
-from .validation import ProtocolReplayState, replay_protocol_log
+from .native_accelerator import compute_state_hash
+from .validation import (
+    PROTOCOL_EVENT_PAYLOAD_SCHEMA,
+    ApprovalState,
+    ProtocolEventState,
+    ProtocolEventTargetState,
+    ProtocolReplayState,
+    RoleAssignmentAuthorityState,
+    SessionValidationState,
+    VersionedEntityRepositoryState,
+    _entity_ref_key,
+    _parse_datetime,
+    replay_protocol_log,
+    validate_envelope_approval_authority,
+    validate_envelope_role_assignment_authority,
+    validate_protocol_envelope_semantics,
+    validate_protocol_envelope_session_semantics,
+    validate_protocol_event_against_authority_and_state,
+    validate_versioned_entity_repository_semantics,
+)
 
 GENESIS_HASH = "0" * 64
+GENESIS_STATE_HASH = "genesis:" + "0" * 64
 STORE_SCHEMA_VERSION = 1
+DEFAULT_CHECKPOINT_INTERVAL = 50
 
 EntityVersionKey = tuple[str, str, int]
 EntityKey = tuple[str, str]
@@ -50,6 +71,12 @@ def chained_event_hash(previous_hash: str, envelope: dict[str, Any]) -> str:
         raise ValueError("previous_hash must be lowercase hexadecimal") from exc
     payload = previous + b"\n" + canonical_json(envelope).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def state_chain_hash(previous_state_hash: str, envelope: dict[str, Any]) -> str:
+    """Compute chained cryptographic state hash (`blake3:...` via native core, or `sha256:...` fallback)."""
+    payload = (previous_state_hash + "\n" + canonical_json(envelope)).encode("utf-8")
+    return compute_state_hash(payload)
 
 
 class SessionStoreError(RuntimeError):
@@ -97,6 +124,285 @@ class AppendResult:
     event_hash: str
     envelope: dict[str, Any]
     already_present: bool = False
+    state_hash: str = ""
+
+
+@dataclass
+class _ProjectionDelta:
+    """O(1) single-event state mutation descriptor produced by incremental validation."""
+
+    session_id: str
+    next_sequence: int
+    message_id: str
+    recorded_at: str | None
+    bootstrap_completed_now: bool = False
+    bootstrap_id: str | None = None
+    consumed_approval_key: EntityVersionKey | None = None
+    entity_key: EntityVersionKey | None = None
+    entity_record: dict[str, Any] | None = None
+    protocol_event_key: EntityVersionKey | None = None
+    protocol_event_record: dict[str, Any] | None = None
+    compensated_target_key: EntityVersionKey | None = None
+    prev_state_hash: str = GENESIS_STATE_HASH
+    next_state_hash: str = GENESIS_STATE_HASH
+
+
+@dataclass
+class _IncrementalSessionState:
+    """Mutable O(1) incremental mirror of `replay_protocol_log` state for one session."""
+
+    session_id: str | None = None
+    last_sequence: int = 0
+    last_recorded_at: str | None = None
+    state_hash: str = GENESIS_STATE_HASH
+    message_ids: set[str] = field(default_factory=set)
+    records: dict[EntityVersionKey, dict[str, Any]] = field(default_factory=dict)
+    latest_versions: dict[EntityKey, int] = field(default_factory=dict)
+    role_records: dict[EntityVersionKey, dict[str, Any]] = field(default_factory=dict)
+    role_latest: dict[EntityKey, int] = field(default_factory=dict)
+    approval_records: dict[EntityVersionKey, dict[str, Any]] = field(default_factory=dict)
+    approval_latest: dict[EntityKey, int] = field(default_factory=dict)
+    active_events: dict[EntityVersionKey, dict[str, Any]] = field(default_factory=dict)
+    compensated: set[EntityVersionKey] = field(default_factory=set)
+    consumed_approvals: set[EntityVersionKey] = field(default_factory=set)
+    bootstrap_completed: bool = False
+    used_bootstrap_ids: set[str] = field(default_factory=set)
+
+    def apply_delta(self, delta: _ProjectionDelta) -> None:
+        if self.session_id is None:
+            self.session_id = delta.session_id
+        self.last_sequence = delta.next_sequence
+        if delta.recorded_at is not None:
+            self.last_recorded_at = delta.recorded_at
+        self.state_hash = delta.next_state_hash
+        self.message_ids.add(delta.message_id)
+        if delta.bootstrap_completed_now:
+            self.bootstrap_completed = True
+            if delta.bootstrap_id is not None:
+                self.used_bootstrap_ids.add(delta.bootstrap_id)
+        if delta.consumed_approval_key is not None:
+            self.consumed_approvals.add(delta.consumed_approval_key)
+        if delta.compensated_target_key is not None:
+            self.compensated.add(delta.compensated_target_key)
+        if delta.protocol_event_key is not None and delta.protocol_event_record is not None:
+            self.active_events[delta.protocol_event_key] = delta.protocol_event_record
+        if delta.entity_key is not None and delta.entity_record is not None:
+            key = delta.entity_key
+            rec = delta.entity_record
+            self.records[key] = rec
+            self.latest_versions[(key[0], key[1])] = key[2]
+            if key[0] == "role_assignment":
+                self.role_records[key] = rec
+                self.role_latest[(key[0], key[1])] = key[2]
+            elif key[0] == "approval":
+                self.approval_records[key] = rec
+                self.approval_latest[(key[0], key[1])] = key[2]
+
+    def to_checkpoint_json(self) -> str:
+        return canonical_json({
+            "session_id": self.session_id,
+            "last_sequence": self.last_sequence,
+            "last_recorded_at": self.last_recorded_at,
+            "state_hash": self.state_hash,
+            "message_ids": sorted(self.message_ids),
+            "records": [[k[0], k[1], k[2], v] for k, v in sorted(self.records.items())],
+            "latest_versions": [[k[0], k[1], v] for k, v in sorted(self.latest_versions.items())],
+            "active_events": [[k[0], k[1], k[2], v] for k, v in sorted(self.active_events.items())],
+            "compensated": [[k[0], k[1], k[2]] for k in sorted(self.compensated)],
+            "consumed_approvals": [[k[0], k[1], k[2]] for k in sorted(self.consumed_approvals)],
+            "bootstrap_completed": self.bootstrap_completed,
+            "used_bootstrap_ids": sorted(self.used_bootstrap_ids),
+        })
+
+    @classmethod
+    def from_checkpoint_json(cls, raw_json: str) -> "_IncrementalSessionState":
+        data = json.loads(raw_json)
+        state = cls(
+            session_id=data.get("session_id"),
+            last_sequence=int(data.get("last_sequence", 0)),
+            last_recorded_at=data.get("last_recorded_at"),
+            state_hash=str(data.get("state_hash", GENESIS_STATE_HASH)),
+            message_ids=set(data.get("message_ids", ())),
+            bootstrap_completed=bool(data.get("bootstrap_completed", False)),
+            used_bootstrap_ids=set(data.get("used_bootstrap_ids", ())),
+        )
+        for etype, eid, ever, rec in data.get("records", ()):
+            key: EntityVersionKey = (etype, eid, int(ever))
+            state.records[key] = rec
+            if etype == "role_assignment":
+                state.role_records[key] = rec
+            elif etype == "approval":
+                state.approval_records[key] = rec
+        for etype, eid, ever in data.get("latest_versions", ()):
+            ekey: EntityKey = (etype, eid)
+            state.latest_versions[ekey] = int(ever)
+            if etype == "role_assignment":
+                state.role_latest[ekey] = int(ever)
+            elif etype == "approval":
+                state.approval_latest[ekey] = int(ever)
+        for etype, eid, ever, rec in data.get("active_events", ()):
+            state.active_events[(etype, eid, int(ever))] = rec
+        for etype, eid, ever in data.get("compensated", ()):
+            state.compensated.add((etype, eid, int(ever)))
+        for etype, eid, ever in data.get("consumed_approvals", ()):
+            state.consumed_approvals.add((etype, eid, int(ever)))
+        return state
+
+    def to_replay_state(self) -> ProtocolReplayState:
+        return ProtocolReplayState(
+            session_id=self.session_id,
+            last_sequence=self.last_sequence,
+            last_recorded_at=self.last_recorded_at,
+            message_ids=frozenset(self.message_ids),
+            records=dict(self.records),
+            latest_versions=dict(self.latest_versions),
+            active_protocol_events={
+                k: v for k, v in self.active_events.items() if k not in self.compensated
+            },
+            compensated_protocol_events=frozenset(self.compensated),
+            consumed_approvals=frozenset(self.consumed_approvals),
+        )
+
+
+def _validate_and_plan_incremental_delta(
+    state: _IncrementalSessionState,
+    envelope: dict[str, Any],
+    *,
+    trusted_recorders: frozenset[tuple[str, str]],
+) -> tuple[_ProjectionDelta, list[str]]:
+    """O(1) single-envelope validation & delta planner matching `replay_protocol_log`."""
+
+    errors: list[str] = []
+    expected_sequence = state.last_sequence + 1
+    message_id = envelope.get("message_id")
+    current_session = envelope.get("session_id")
+    if state.session_id is not None and current_session != state.session_id:
+        errors.append("protocol_log_session_mismatch")
+
+    if envelope.get("kind") != "event":
+        errors.append("protocol_log_command_not_replayable")
+        return (
+            _ProjectionDelta(
+                session_id=str(current_session or ""),
+                next_sequence=expected_sequence,
+                message_id=str(message_id or ""),
+                recorded_at=None,
+            ),
+            errors,
+        )
+
+    if envelope.get("sequence") != expected_sequence:
+        errors.append("protocol_log_sequence_gap")
+    if not isinstance(message_id, str) or message_id in state.message_ids:
+        errors.append("protocol_log_message_id_duplicate")
+    causation_id = envelope.get("causation_id")
+    if causation_id is not None and causation_id not in state.message_ids:
+        errors.append("protocol_log_causation_not_prior")
+    for related in envelope.get("related_events", []):
+        if related not in state.message_ids:
+            errors.append("protocol_log_related_event_not_prior")
+
+    recorded_at = envelope.get("recorded_at")
+    if isinstance(recorded_at, str) and isinstance(state.last_recorded_at, str):
+        if _parse_datetime(recorded_at) < _parse_datetime(state.last_recorded_at):
+            errors.append("protocol_log_recorded_time_regressed")
+
+    errors.extend(validate_protocol_envelope_semantics(envelope))
+    session_state = SessionValidationState(
+        event_count=expected_sequence - 1,
+        bootstrap_completed=state.bootstrap_completed,
+        used_bootstrap_ids=state.used_bootstrap_ids,  # type: ignore[arg-type]
+        trusted_recorders=trusted_recorders,
+    )
+    errors.extend(validate_protocol_envelope_session_semantics(envelope, session_state))
+
+    bootstrap_completed_now = False
+    bootstrap_id: str | None = None
+    if envelope.get("type") == "session.bootstrap.completed":
+        bootstrap_completed_now = True
+        raw_bid = envelope.get("bootstrap", {}).get("bootstrap_id")
+        if isinstance(raw_bid, str):
+            bootstrap_id = raw_bid
+
+    consumed_approval_key: EntityVersionKey | None = None
+    entity_key: EntityVersionKey | None = None
+    entity_record: dict[str, Any] | None = None
+    protocol_event_key: EntityVersionKey | None = None
+    protocol_event_record: dict[str, Any] | None = None
+    compensated_target_key: EntityVersionKey | None = None
+
+    if (
+        envelope.get("event_class") == "protocol_event"
+        and envelope.get("payload_schema") == "urn:w1-cip:schema:0.1:versioned-entity"
+    ):
+        record = envelope.get("payload", {})
+        # Zero-copy O(1) state views (validators perform read-only .get / `in` checks)
+        repo_state = VersionedEntityRepositoryState(
+            latest_versions=state.latest_versions,
+            accepted_versions=state.records,  # type: ignore[arg-type]
+        )
+        errors.extend(validate_versioned_entity_repository_semantics(record, repo_state))
+
+        role_state = RoleAssignmentAuthorityState(state.role_records, state.role_latest)
+        if envelope.get("type") != "session.bootstrap.completed":
+            errors.extend(validate_envelope_role_assignment_authority(envelope, role_state))
+            approval_state = ApprovalState(
+                approvals=state.approval_records,
+                latest_versions=state.approval_latest,
+                consumed=state.consumed_approvals,  # type: ignore[arg-type]
+            )
+            errors.extend(
+                validate_envelope_approval_authority(envelope, approval_state, role_state)
+            )
+            approval_key = _entity_ref_key(envelope.get("authorized_by", {}))
+            if approval_key is not None and approval_key[0] == "approval":
+                consumed_approval_key = approval_key
+
+        if record.get("legal_payload_schema") == PROTOCOL_EVENT_PAYLOAD_SCHEMA:
+            target_state = ProtocolEventTargetState(state.records, state.latest_versions)
+            pe_state = ProtocolEventState(state.active_events, state.compensated)  # type: ignore[arg-type]
+            errors.extend(
+                validate_protocol_event_against_authority_and_state(
+                    envelope, target_state, pe_state, role_state
+                )
+            )
+            pe_key = _entity_ref_key(record.get("entity", {}))
+            pe_payload = record.get("legal_payload", {})
+            if pe_key is not None:
+                if pe_payload.get("event_type") == "compensation_recorded":
+                    target_key = _entity_ref_key(
+                        pe_payload.get("compensation", {}).get("compensates_event", {})
+                    )
+                    if target_key is not None:
+                        compensated_target_key = target_key
+                else:
+                    protocol_event_key = pe_key
+                    protocol_event_record = record
+
+        key = _entity_ref_key(record.get("entity", {}))
+        if key is not None:
+            entity_key = key
+            entity_record = record
+
+    prev_s_hash = state.state_hash
+    next_s_hash = state_chain_hash(prev_s_hash, envelope) if not errors else prev_s_hash
+    delta = _ProjectionDelta(
+        session_id=str(current_session or state.session_id or ""),
+        next_sequence=expected_sequence,
+        message_id=str(message_id or ""),
+        recorded_at=recorded_at if isinstance(recorded_at, str) else None,
+        bootstrap_completed_now=bootstrap_completed_now,
+        bootstrap_id=bootstrap_id,
+        consumed_approval_key=consumed_approval_key,
+        entity_key=entity_key,
+        entity_record=entity_record,
+        protocol_event_key=protocol_event_key,
+        protocol_event_record=protocol_event_record,
+        compensated_target_key=compensated_target_key,
+        prev_state_hash=prev_s_hash,
+        next_state_hash=next_s_hash,
+    )
+    return delta, errors
 
 
 @dataclass(frozen=True)
@@ -173,6 +479,7 @@ class SessionStore:
         replay_validator: ReplayValidator = replay_protocol_log,
         trusted_recorders: Iterable[tuple[str, str]] | None = None,
         busy_timeout_ms: int = 5_000,
+        checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
     ) -> None:
         self.path = Path(database_path)
         if str(database_path) != ":memory:":
@@ -180,6 +487,9 @@ class SessionStore:
         self._lock = threading.RLock()
         self._requested_trusted_recorders = frozenset(trusted_recorders or ())
         self._base_replay_validator = replay_validator
+        self._use_incremental = replay_validator is replay_protocol_log
+        self._checkpoint_interval = max(0, int(checkpoint_interval))
+        self._incremental_states: dict[str, _IncrementalSessionState] = {}
         selected_schema_dir = (
             Path(schema_dir) if schema_dir is not None else _default_schema_directory()
         )
@@ -203,6 +513,8 @@ class SessionStore:
             )
         else:
             self._replay_validator = replay_validator
+        if self._use_incremental:
+            self._backfill_legacy_state_heads()
 
     def __enter__(self) -> "SessionStore":
         return self
@@ -304,6 +616,24 @@ class SessionStore:
         CREATE INDEX IF NOT EXISTS protocol_effects_subject_idx
         ON protocol_effects(session_id, subject_type, subject_id, active);
 
+        CREATE TABLE IF NOT EXISTS session_state_heads (
+            session_id TEXT PRIMARY KEY,
+            last_sequence INTEGER NOT NULL CHECK (last_sequence >= 0),
+            prev_state_hash TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS session_checkpoints (
+            session_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL CHECK (sequence >= 1),
+            prev_state_hash TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            PRIMARY KEY (session_id, sequence),
+            FOREIGN KEY (session_id, sequence) REFERENCES events(session_id, sequence)
+        );
+
         CREATE TRIGGER IF NOT EXISTS events_no_update
         BEFORE UPDATE ON events
         BEGIN
@@ -351,6 +681,97 @@ class SessionStore:
                     self._connection.execute("ROLLBACK")
                 raise
         return frozenset((row["principal_type"], row["principal_id"]) for row in rows)
+
+    def _backfill_legacy_state_heads(self) -> None:
+        """Automatically backfill state heads and checkpoints for legacy DBs lacking them."""
+        with self._lock:
+            pending = self._connection.execute(
+                """
+                SELECT s.session_id, s.last_sequence
+                FROM sessions s
+                LEFT JOIN session_state_heads h ON h.session_id = s.session_id
+                WHERE s.last_sequence > 0
+                  AND (h.session_id IS NULL OR h.last_sequence < s.last_sequence)
+                ORDER BY s.session_id
+                """
+            ).fetchall()
+            if not pending:
+                return
+
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._connection.execute(
+                    """
+                    SELECT s.session_id, s.last_sequence
+                    FROM sessions s
+                    LEFT JOIN session_state_heads h ON h.session_id = s.session_id
+                    WHERE s.last_sequence > 0
+                      AND (h.session_id IS NULL OR h.last_sequence < s.last_sequence)
+                    ORDER BY s.session_id
+                    """
+                ).fetchall()
+                for row in rows:
+                    sid = str(row["session_id"])
+                    target_seq = int(row["last_sequence"])
+                    ev_rows = self._connection.execute(
+                        """
+                        SELECT envelope_json
+                        FROM events
+                        WHERE session_id = ? AND sequence <= ?
+                        ORDER BY sequence
+                        """,
+                        (sid, target_seq),
+                    ).fetchall()
+                    if not ev_rows:
+                        continue
+                    state = _IncrementalSessionState()
+                    prev_s_hash = GENESIS_STATE_HASH
+                    valid = True
+                    for ev_row in ev_rows:
+                        try:
+                            env = json.loads(ev_row["envelope_json"])
+                        except json.JSONDecodeError:
+                            valid = False
+                            break
+                        delta, errors = _validate_and_plan_incremental_delta(
+                            state, env, trusted_recorders=self._trusted_recorders
+                        )
+                        if errors:
+                            valid = False
+                            break
+                        prev_s_hash = delta.prev_state_hash
+                        state.apply_delta(delta)
+                    if not valid or state.last_sequence == 0:
+                        # Preserve tampered/corrupted DBs untouched so verify_integrity() reports errors cleanly
+                        continue
+                    self._connection.execute(
+                        """
+                        INSERT OR REPLACE INTO session_state_heads(
+                            session_id, last_sequence, prev_state_hash, state_hash
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (sid, state.last_sequence, prev_s_hash, state.state_hash),
+                    )
+                    self._connection.execute(
+                        """
+                        INSERT OR REPLACE INTO session_checkpoints(
+                            session_id, sequence, prev_state_hash, state_hash, snapshot_json
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            state.last_sequence,
+                            prev_s_hash,
+                            state.state_hash,
+                            state.to_checkpoint_json(),
+                        ),
+                    )
+                    self._incremental_states[sid] = state
+                self._connection.execute("COMMIT")
+            except Exception:
+                if self._connection.in_transaction:
+                    self._connection.execute("ROLLBACK")
+                raise
 
     @property
     def trusted_recorders(self) -> frozenset[tuple[str, str]]:
@@ -469,10 +890,29 @@ class SessionStore:
                 if structural_errors:
                     raise StoreValidationError(structural_errors)
 
-                prior = self._load_envelopes_locked(session_id)
-                projection, replay_errors = self._replay_validator(prior + [candidate])
-                if replay_errors:
-                    raise StoreValidationError(replay_errors)
+                inc_state: _IncrementalSessionState | None = None
+                delta: _ProjectionDelta | None = None
+                projection: ProtocolReplayState | None = None
+
+                if self._use_incremental:
+                    inc_state = self._get_or_restore_incremental_state_locked(
+                        session_id, last_sequence
+                    )
+                    delta, replay_errors = _validate_and_plan_incremental_delta(
+                        inc_state,
+                        candidate,
+                        trusted_recorders=self._trusted_recorders,
+                    )
+                    if replay_errors:
+                        raise StoreValidationError(replay_errors)
+                    state_hash = delta.next_state_hash
+                else:
+                    prior = self._load_envelopes_locked(session_id)
+                    projection, replay_errors = self._replay_validator(prior + [candidate])
+                    if replay_errors:
+                        raise StoreValidationError(replay_errors)
+                    prev_s_hash = self._get_state_hash_locked(session_id)
+                    state_hash = state_chain_hash(prev_s_hash, candidate)
 
                 event_hash = chained_event_hash(last_hash, candidate)
                 recorded_at = candidate.get("recorded_at")
@@ -512,7 +952,21 @@ class SessionStore:
                         event_hash,
                     ),
                 )
-                self._replace_projection_locked(session_id, projection)
+
+                if self._use_incremental and inc_state is not None and delta is not None:
+                    self._apply_projection_delta_locked(session_id, delta, next_sequence)
+                elif projection is not None:
+                    self._replace_projection_locked(session_id, projection)
+                    prev_s_hash = self._get_state_hash_locked(session_id)
+                    self._connection.execute(
+                        """
+                        INSERT OR REPLACE INTO session_state_heads(
+                            session_id, last_sequence, prev_state_hash, state_hash
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (session_id, next_sequence, prev_s_hash, state_hash),
+                    )
+
                 self._connection.execute(
                     """
                     UPDATE sessions
@@ -526,13 +980,49 @@ class SessionStore:
                         session_id,
                     ),
                 )
-                self._connection.execute("COMMIT")
+
+                should_checkpoint = (
+                    self._use_incremental
+                    and inc_state is not None
+                    and delta is not None
+                    and self._checkpoint_interval > 0
+                    and (next_sequence % self._checkpoint_interval == 0)
+                )
+                if should_checkpoint and inc_state is not None and delta is not None:
+                    # Apply delta to a copy first so rollback leaves inc_state untouched on DB error
+                    inc_state.apply_delta(delta)
+                    try:
+                        self._connection.execute(
+                            """
+                            INSERT OR REPLACE INTO session_checkpoints(
+                                session_id, sequence, prev_state_hash, state_hash, snapshot_json
+                            ) VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                session_id,
+                                next_sequence,
+                                delta.prev_state_hash,
+                                delta.next_state_hash,
+                                inc_state.to_checkpoint_json(),
+                            ),
+                        )
+                        self._connection.execute("COMMIT")
+                    except Exception:
+                        # Invalidate cache if commit fails after in-memory mutation
+                        self._incremental_states.pop(session_id, None)
+                        raise
+                else:
+                    self._connection.execute("COMMIT")
+                    if self._use_incremental and inc_state is not None and delta is not None:
+                        inc_state.apply_delta(delta)
+
                 return AppendResult(
                     session_id=session_id,
                     sequence=next_sequence,
                     message_id=message_id,
                     event_hash=event_hash,
                     envelope=candidate,
+                    state_hash=state_hash,
                 )
             except Exception:
                 if self._connection.in_transaction:
@@ -559,6 +1049,201 @@ class SessionStore:
             results.append(result)
             expected = result.sequence
         return results
+
+    def _get_state_hash_locked(self, session_id: str) -> str:
+        row = self._connection.execute(
+            "SELECT state_hash FROM session_state_heads WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return str(row["state_hash"]) if row is not None else GENESIS_STATE_HASH
+
+    def _get_or_restore_incremental_state_locked(
+        self, session_id: str, expected_sequence: int
+    ) -> _IncrementalSessionState:
+        cached = self._incremental_states.get(session_id)
+        if cached is not None and cached.last_sequence == expected_sequence:
+            return cached
+
+        # Cold-start or cross-process recovery: restore from latest checkpoint <= expected_sequence
+        cp_row = self._connection.execute(
+            """
+            SELECT sequence, snapshot_json
+            FROM session_checkpoints
+            WHERE session_id = ? AND sequence <= ?
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (session_id, expected_sequence),
+        ).fetchone()
+
+        if cp_row is not None:
+            state = _IncrementalSessionState.from_checkpoint_json(cp_row["snapshot_json"])
+            tail_after = int(cp_row["sequence"])
+        else:
+            state = _IncrementalSessionState()
+            tail_after = 0
+
+        if tail_after < expected_sequence:
+            tail_rows = self._connection.execute(
+                """
+                SELECT envelope_json
+                FROM events
+                WHERE session_id = ? AND sequence > ? AND sequence <= ?
+                ORDER BY sequence
+                """,
+                (session_id, tail_after, expected_sequence),
+            ).fetchall()
+            for row in tail_rows:
+                env = json.loads(row["envelope_json"])
+                delta, errors = _validate_and_plan_incremental_delta(
+                    state, env, trusted_recorders=self._trusted_recorders
+                )
+                if errors:
+                    raise StoreIntegrityError(errors)
+                state.apply_delta(delta)
+
+        self._incremental_states[session_id] = state
+        return state
+
+    def _apply_projection_delta_locked(
+        self, session_id: str, delta: _ProjectionDelta, sequence: int
+    ) -> None:
+        """Apply O(1) incremental Delta UPSERTs for a single accepted event."""
+
+        if delta.entity_key is not None and delta.entity_record is not None:
+            entity_type, entity_id, version = delta.entity_key
+            rec = delta.entity_record
+            creator_msg_id = rec.get("created_by_event_id")
+            if creator_msg_id != delta.message_id:
+                row = self._connection.execute(
+                    "SELECT sequence FROM events WHERE session_id = ? AND message_id = ?",
+                    (session_id, creator_msg_id),
+                ).fetchone()
+                if row is None:
+                    raise StoreIntegrityError(["projection_creator_event_missing"])
+                rec_seq = int(row["sequence"])
+            else:
+                rec_seq = sequence
+
+            self._connection.execute(
+                """
+                INSERT INTO entity_versions(
+                    session_id, entity_type, entity_id, entity_version,
+                    sequence, message_id, record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    entity_type,
+                    entity_id,
+                    version,
+                    rec_seq,
+                    creator_msg_id,
+                    canonical_json(rec),
+                ),
+            )
+            self._connection.execute(
+                """
+                INSERT INTO latest_entities(
+                    session_id, entity_type, entity_id, entity_version
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id, entity_type, entity_id)
+                DO UPDATE SET entity_version = excluded.entity_version
+                """,
+                (session_id, entity_type, entity_id, version),
+            )
+
+            if entity_type == "protocol_event":
+                payload = rec.get("legal_payload", {})
+                subject = payload.get("subject", {})
+                is_active = 1 if delta.protocol_event_key is not None else 0
+                self._connection.execute(
+                    """
+                    INSERT OR REPLACE INTO protocol_effects(
+                        session_id, event_entity_id, event_entity_version,
+                        event_type, subject_type, subject_id, subject_version,
+                        active, record_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        entity_id,
+                        version,
+                        payload.get("event_type"),
+                        subject.get("entity_type"),
+                        subject.get("entity_id"),
+                        subject.get("entity_version"),
+                        is_active,
+                        canonical_json(rec),
+                    ),
+                )
+
+        if delta.compensated_target_key is not None:
+            _, target_id, target_ver = delta.compensated_target_key
+            self._connection.execute(
+                """
+                UPDATE protocol_effects
+                SET active = 0
+                WHERE session_id = ? AND event_entity_id = ? AND event_entity_version = ?
+                """,
+                (session_id, target_id, target_ver),
+            )
+
+        self._connection.execute(
+            """
+            INSERT OR REPLACE INTO session_state_heads(
+                session_id, last_sequence, prev_state_hash, state_hash
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (session_id, sequence, delta.prev_state_hash, delta.next_state_hash),
+        )
+
+    def get_state_hash(self, session_id: str) -> str:
+        """Return the latest chained cryptographic state hash (`blake3:...` or `sha256:...`)."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT state_hash FROM session_state_heads WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is not None:
+                return str(row["state_hash"])
+            exists = self._connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if exists is None:
+                raise SessionNotFoundError()
+            return GENESIS_STATE_HASH
+
+    def get_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """Return metadata for persisted periodic snapshot checkpoints."""
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT sequence, prev_state_hash, state_hash
+                FROM session_checkpoints
+                WHERE session_id = ?
+                ORDER BY sequence
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "sequence": int(row["sequence"]),
+                "prev_state_hash": str(row["prev_state_hash"]),
+                "state_hash": str(row["state_hash"]),
+            }
+            for row in rows
+        ]
+
+    def compute_cold_replay_state_hash(self, session_id: str) -> str:
+        """Compute the chained state hash from sequence 1 via full cold replay."""
+        envelopes = self.get_events(session_id)
+        if not envelopes and not any(s.session_id == session_id for s in self.list_sessions()):
+            raise SessionNotFoundError()
+        curr = GENESIS_STATE_HASH
+        for env in envelopes:
+            curr = state_chain_hash(curr, env)
+        return curr
 
     def _replace_projection_locked(
         self, session_id: str, projection: ProtocolReplayState
@@ -887,6 +1572,7 @@ class SessionStore:
                 if errors:
                     raise StoreIntegrityError(errors)
                 self._replace_projection_locked(session_id, projection)
+                self._incremental_states.pop(session_id, None)
                 self._connection.execute("COMMIT")
                 return projection
             except Exception:

@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define W1_SANDBOX_ABI_VERSION 2U
+#define W1_SANDBOX_ABI_VERSION 3U
 
 #ifdef _WIN32
   #define W1_EXPORT __declspec(dllexport)
@@ -39,6 +39,7 @@ typedef struct {
     int32_t  unconstrained_cpu;   /* 1 = high/normal CPU priority, no artificial throttling */
     const char* working_dir;      /* Isolated execution directory (NULL = current) */
     uint64_t max_capture_bytes;   /* Max stdout/stderr capture bytes (0 = default 64MB) */
+    int32_t  drop_privileges;     /* 1 = Low Integrity (Win32) / seccomp+NO_NEW_PRIVS (Linux) */
 } W1SandboxConfig;
 
 /**

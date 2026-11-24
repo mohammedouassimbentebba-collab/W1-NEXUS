@@ -97,6 +97,20 @@ function renderSVG_DAG(svg, data) {
 
   const width = svg.clientWidth || 900;
   const height = 450;
+
+  if (nodes.length === 0) {
+    const emptyText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    emptyText.setAttribute('x', width / 2);
+    emptyText.setAttribute('y', height / 2);
+    emptyText.setAttribute('text-anchor', 'middle');
+    emptyText.setAttribute('fill', '#94a3b8');
+    emptyText.setAttribute('font-size', '14px');
+    emptyText.setAttribute('font-family', 'Plus Jakarta Sans, sans-serif');
+    emptyText.textContent = data.message || 'No active W1-CIP session run (IDLE)';
+    svg.appendChild(emptyText);
+    return;
+  }
+
   const nodeCount = nodes.length;
   const spacingX = width / (nodeCount + 1);
 

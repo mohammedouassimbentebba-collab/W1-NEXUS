@@ -53,7 +53,7 @@ const SAFE_ENV_KEYS = [
   'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'OS',
   'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
   'PYTHONPATH', 'VIRTUAL_ENV', 'PYTHONHOME', 'PYTHONIOENCODING', 'PYTHONUTF8',
-  'LANG', 'LC_ALL',
+  'W1_DISABLE_NATIVE', 'LANG', 'LC_ALL',
 ];
 
 function buildSafeEnv() {
@@ -66,6 +66,206 @@ function buildSafeEnv() {
   if (!safe.PYTHONIOENCODING) safe.PYTHONIOENCODING = 'utf-8';
   if (!safe.PYTHONUTF8) safe.PYTHONUTF8 = '1';
   return safe;
+}
+
+function resolvePythonBin() {
+  const venvPyWin = path.join(ROOT_DIR, '.venv_benchmark', 'Scripts', 'python.exe');
+  const venvPyPosix = path.join(ROOT_DIR, '.venv_benchmark', 'bin', 'python');
+  return process.env.PYTHON_EXEC || (fs.existsSync(venvPyWin) ? venvPyWin : (fs.existsSync(venvPyPosix) ? venvPyPosix : 'python'));
+}
+
+function runPythonJsonQuery(pyCode, args = [], timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const pyBin = resolvePythonBin();
+    const child = spawn(pyBin, ['-c', pyCode, ...args], {
+      cwd: ROOT_DIR,
+      env: buildSafeEnv(),
+    });
+    let out = '';
+    let errOut = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { child.kill(); } catch {}
+        reject(new Error(`Python diagnostic query timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.stderr.on('data', d => { errOut += d.toString(); });
+    child.on('error', err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        return reject(new Error(errOut.trim() || `Python exited with code ${code}`));
+      }
+      try {
+        resolve(JSON.parse(out.trim()));
+      } catch (parseErr) {
+        reject(new Error(`Invalid JSON from Python probe: ${parseErr.message}`));
+      }
+    });
+  });
+}
+
+// Short TTL cache for live /api/status native diagnostics (bypassable with ?refresh=1)
+const STATUS_CACHE_TTL_MS = 3000;
+let cachedLiveStatus = null;
+let cachedLiveStatusAt = 0;
+
+function detectConfiguredProviders() {
+  // Reports only boolean configuration presence — never reads or exposes secret values
+  const providers = [
+    { id: 'openai', env: 'OPENAI_API_KEY' },
+    { id: 'anthropic', env: 'ANTHROPIC_API_KEY' },
+    { id: 'gemini', env: 'GEMINI_API_KEY' },
+    { id: 'deepseek', env: 'DEEPSEEK_API_KEY' },
+    { id: 'xai', env: 'XAI_API_KEY' },
+  ];
+  return providers.map(p => ({
+    id: p.id,
+    configured: Boolean(process.env[p.env] && String(process.env[p.env]).trim().length > 0),
+  }));
+}
+
+async function queryLiveStatus(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedLiveStatus && (now - cachedLiveStatusAt) < STATUS_CACHE_TTL_MS) {
+    return { ...cachedLiveStatus, timestamp: now, cached: true };
+  }
+
+  const pyCode = [
+    "import sys, json",
+    "sys.path.insert(0, 'src')",
+    "from w1cip.native_accelerator import diagnose_native_status",
+    "from w1cip.native_sandbox import diagnose_sandbox_status",
+    "print(json.dumps({'rust_core': diagnose_native_status(), 'c_sandbox': diagnose_sandbox_status()}))",
+  ].join('; ');
+
+  let rustDiag;
+  let sandboxDiag;
+  let probeStatus = 'LIVE';
+  let probeError = null;
+  try {
+    const live = await runPythonJsonQuery(pyCode, [], 5000);
+    rustDiag = live.rust_core || {};
+    sandboxDiag = live.c_sandbox || {};
+  } catch (err) {
+    probeStatus = 'DEGRADED';
+    probeError = err ? err.message : 'Diagnostic probe failed';
+    rustDiag = { rust_core_available: false, active_hash_backend: 'unavailable', error: probeError };
+    sandboxDiag = { native_available: false, backend: 'unavailable', error: probeError };
+  }
+
+  const statusData = {
+    product: 'W1™ NEXUS Studio',
+    version: '0.1.0-studio',
+    protocol: 'W1-CIP v1.1',
+    diagnostic_source: probeStatus,
+    ...(probeError ? { diagnostic_error: probeError } : {}),
+    rust_core: {
+      available: Boolean(rustDiag.rust_core_available),
+      hash_backend: rustDiag.active_hash_backend || 'unknown',
+      dag_backend: rustDiag.active_dag_backend || 'unknown',
+      abi_version: rustDiag.abi_version ?? null,
+      build_stamp: rustDiag.build_stamp ?? null,
+      stale_binary: Boolean(rustDiag.stale_binary),
+      native_disabled: Boolean(rustDiag.native_disabled),
+    },
+    c_sandbox: {
+      available: Boolean(sandboxDiag.native_available),
+      backend: sandboxDiag.backend || 'unknown',
+      abi_version: sandboxDiag.abi_version ?? null,
+      build_stamp: sandboxDiag.build_stamp ?? null,
+      stale_binary: Boolean(sandboxDiag.stale_binary),
+      toctou_suspended_attach: Boolean(sandboxDiag.toctou_suspended_attach),
+      privilege_drop_supported: Boolean(sandboxDiag.privilege_drop_supported),
+      unconstrained_compute: Boolean(sandboxDiag.unconstrained_compute),
+      native_disabled: Boolean(sandboxDiag.native_disabled),
+    },
+    ingestion_pipeline: {
+      max_payload_bytes: MAX_PAYLOAD_BYTES,
+      max_payload_mb: Math.round(MAX_PAYLOAD_BYTES / (1024 * 1024)),
+      token_capacity_envelope: '4M-8M_TOKENS',
+      streaming_supported: true,
+    },
+    configured_providers: detectConfiguredProviders(),
+    timestamp: now,
+    cached: false,
+  };
+
+  cachedLiveStatus = statusData;
+  cachedLiveStatusAt = now;
+  return statusData;
+}
+
+async function queryLiveDag() {
+  const sessionDb = process.env.NEXUS_SESSION_DB ? path.resolve(process.env.NEXUS_SESSION_DB) : null;
+  if (!sessionDb || !fs.existsSync(sessionDb)) {
+    return {
+      active_run: false,
+      status: 'IDLE',
+      session_id: null,
+      state_hash: null,
+      nodes: [],
+      edges: [],
+      acyclic_verified: true,
+      backend: 'idle',
+      message: 'No active W1-CIP session run. Set NEXUS_SESSION_DB or start a session to inspect live DAG state.',
+      timestamp: Date.now(),
+    };
+  }
+
+  const pyCode = [
+    "import sys, json",
+    "sys.path.insert(0, 'src')",
+    "from w1cip.session_store import SessionStore",
+    "from w1cip.native_accelerator import verify_dag_acyclic, diagnose_native_status",
+    "db = sys.argv[1]",
+    "store = SessionStore(db)",
+    "try:",
+    "    sessions = store.list_sessions()",
+    "    dag_backend = diagnose_native_status().get('active_dag_backend', 'python_kahn')",
+    "    if not sessions:",
+    "        print(json.dumps({'active_run': False, 'status': 'IDLE', 'session_id': None, 'state_hash': None, 'nodes': [], 'edges': [], 'acyclic_verified': True, 'backend': dag_backend, 'message': 'Session store is initialized with no recorded runs.'}))",
+    "    else:",
+    "        latest = sessions[-1]",
+    "        sid = latest.session_id",
+    "        events = store.get_events(sid)",
+    "        nodes = [{'id': e.get('message_id', f'evt-{i+1}'), 'label': e.get('type', 'event'), 'type': e.get('type', 'event'), 'status': 'VERIFIED', 'hash': f'seq:{e.get(\"sequence\", i+1)}'} for i, e in enumerate(events)]",
+    "        edges = [{'from': nodes[i-1]['id'], 'to': nodes[i]['id']} for i in range(1, len(nodes))]",
+    "        acyclic = verify_dag_acyclic([(ed['from'], ed['to']) for ed in edges])",
+    "        print(json.dumps({'active_run': True, 'status': 'ACTIVE', 'session_id': sid, 'event_count': len(events), 'state_hash': store.get_state_hash(sid), 'nodes': nodes, 'edges': edges, 'acyclic_verified': acyclic, 'backend': dag_backend}))",
+    "finally:",
+    "    store.close()",
+  ].join('\n');
+
+  try {
+    const dag = await runPythonJsonQuery(pyCode, [sessionDb], 5000);
+    return { ...dag, timestamp: Date.now() };
+  } catch (err) {
+    return {
+      active_run: false,
+      status: 'DEGRADED',
+      session_id: null,
+      state_hash: null,
+      nodes: [],
+      edges: [],
+      acyclic_verified: true,
+      backend: 'unavailable',
+      error: err ? err.message : 'Failed to inspect live DAG state',
+      timestamp: Date.now(),
+    };
+  }
 }
 
 // Active SSE client connections
@@ -174,42 +374,19 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  // 1. API: /api/status
+  // 1. API: /api/status (Live native/sandbox diagnostics — zero hardcoded fake metrics)
   if (pathname === '/api/status' && req.method === 'GET') {
-    const statusData = {
-      product: 'W1™ NEXUS Studio',
-      version: '0.1.0-studio',
-      protocol: 'W1-CIP v1.1',
-      safety_standard: 'DO-178C Level A',
-      rust_core: {
-        available: true,
-        hash_backend: 'rust_blake3 (AVX2 Hardware SIMD)',
-        dag_backend: 'rust_petgraph',
-        throughput_ops_sec: 141611,
-      },
-      c_sandbox: {
-        available: true,
-        backend: 'win32_job_objects',
-        unconstrained_compute: true,
-        memory_envelope_mb: 2048,
-        forkbomb_guard: true,
-      },
-      ingestion_pipeline: {
-        max_payload_bytes: MAX_PAYLOAD_BYTES,
-        max_payload_mb: Math.round(MAX_PAYLOAD_BYTES / (1024 * 1024)),
-        token_capacity_envelope: '4M-8M_TOKENS',
-        streaming_supported: true,
-      },
-      models: [
-        { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', role: 'Chief Attestor / Synthesizer', status: 'ONLINE' },
-        { id: 'claude-opus-5', name: 'Claude Opus 5', role: 'Lead Architect & Executor', status: 'UPSTREAM_POOLED' },
-        { id: 'gpt-6-astra', name: 'GPT-6 Astra', role: 'Strategic Planner', status: 'UPSTREAM_POOLED' },
-        { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', role: 'Adversarial Auditor', status: 'UPSTREAM_POOLED' },
-      ],
-      timestamp: Date.now(),
-    };
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify(statusData, null, 2));
+    const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
+    queryLiveStatus(forceRefresh)
+      .then(statusData => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(statusData, null, 2));
+      })
+      .catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err ? err.message : 'Status probe failed' }));
+      });
+    return;
   }
 
   // 2. API: /api/benchmarks (Non-blocking async file read)
@@ -231,27 +408,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // 3. API: /api/dag
+  // 3. API: /api/dag (Live SessionStore DAG inspection or explicit IDLE state)
   if (pathname === '/api/dag' && req.method === 'GET') {
-    const dagData = {
-      nodes: [
-        { id: 'GOAL', label: 'GoalContract', type: 'contract', status: 'VERIFIED', hash: 'e38e0634e01e56...' },
-        { id: 'PLAN', label: 'Strategic Plan (GPT-6)', type: 'plan', status: 'VERIFIED', hash: '4921baad4b97...' },
-        { id: 'EXEC', label: 'Systems Exec (Opus 5)', type: 'exec', status: 'VERIFIED', hash: '0be4f72f86e5...' },
-        { id: 'AUDIT', label: 'Adversarial Audit (Opus 4.8)', type: 'audit', status: 'VERIFIED', hash: 'd8aed8f1a681...' },
-        { id: 'SYNTH', label: 'Consensus Attest (DeepSeek V4)', type: 'synthesis', status: 'SEALED', hash: 'cfa2954f08e6...' },
-      ],
-      edges: [
-        { from: 'GOAL', to: 'PLAN' },
-        { from: 'PLAN', to: 'EXEC' },
-        { from: 'EXEC', to: 'AUDIT' },
-        { from: 'AUDIT', to: 'SYNTH' },
-      ],
-      acyclic_verified: true,
-      backend: 'rust_petgraph',
-    };
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify(dagData, null, 2));
+    queryLiveDag()
+      .then(dagData => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(dagData, null, 2));
+      })
+      .catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err ? err.message : 'DAG inspection failed' }));
+      });
+    return;
   }
 
   // 4. API: /api/events (Server-Sent Events) — token required (EventSource cannot send headers)
@@ -321,10 +489,7 @@ const server = http.createServer((req, res) => {
 
         broadcastEvent('dispatch', { command, timestamp: Date.now() });
 
-        // Auto-detect virtual environment python binary or fallback to system python
-        const venvPyWin = path.join(ROOT_DIR, '.venv_benchmark', 'Scripts', 'python.exe');
-        const venvPyPosix = path.join(ROOT_DIR, '.venv_benchmark', 'bin', 'python');
-        const PYTHON_BIN = process.env.PYTHON_EXEC || (fs.existsSync(venvPyWin) ? venvPyWin : (fs.existsSync(venvPyPosix) ? venvPyPosix : 'python'));
+        const PYTHON_BIN = resolvePythonBin();
 
         // Command is passed as argv[1] — never interpolated into Python source code
         const pyScript = "import sys, json; sys.path.insert(0, 'src'); from w1cip.native_sandbox import execute_sandboxed; res = execute_sandboxed(sys.argv[1], timeout_s=10.0); print(json.dumps({'exit_code': res.exit_code, 'stdout': res.stdout, 'stderr': res.stderr, 'elapsed_ms': res.elapsed_ms, 'backend': res.backend}))";

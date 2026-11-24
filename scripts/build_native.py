@@ -100,7 +100,10 @@ def build_c_sandbox() -> Path:
         "-shared",
         f'-DW1_SANDBOX_BUILD_STAMP="{stamp}"',
     ]
-    if not is_windows:
+    link_flags: list[str] = []
+    if is_windows:
+        link_flags.append("-ladvapi32")
+    else:
         base_flags.append("-fPIC")
 
     print(f"[build_native] Building C sandbox ({c_lib_name}) stamp={stamp} via {Path(compiler).name}...")
@@ -111,11 +114,11 @@ def build_c_sandbox() -> Path:
         shutil.copy2(C_SANDBOX_DIR / "w1_sandbox.h", tmp_dir / "w1_sandbox.h")
         shutil.copy2(C_SANDBOX_DIR / "w1_sandbox.c", tmp_dir / "w1_sandbox.c")
         tmp_out = tmp_dir / c_lib_name
-        cmd = [*base_flags, "-o", str(tmp_out), str(tmp_dir / "w1_sandbox.c")]
+        cmd = [*base_flags, "-o", str(tmp_out), str(tmp_dir / "w1_sandbox.c"), *link_flags]
         subprocess.run(cmd, check=True)
         shutil.copy2(tmp_out, out_path)
     else:
-        cmd = [*base_flags, "-o", str(out_path), str(C_SANDBOX_DIR / "w1_sandbox.c")]
+        cmd = [*base_flags, "-o", str(out_path), str(C_SANDBOX_DIR / "w1_sandbox.c"), *link_flags]
         subprocess.run(cmd, check=True)
 
     print(f"[build_native] Built {out_path} ({out_path.stat().st_size:,} bytes)")

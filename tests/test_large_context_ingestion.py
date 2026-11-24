@@ -44,9 +44,18 @@ class TestLargeContextIngestion(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if cls.proc and cls.proc.poll() is None:
-            cls.proc.terminate()
-            cls.proc.wait(timeout=3)
+        if cls.proc:
+            if cls.proc.poll() is None:
+                cls.proc.terminate()
+                try:
+                    cls.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    cls.proc.kill()
+                    cls.proc.wait(timeout=3)
+            if cls.proc.stdout:
+                cls.proc.stdout.close()
+            if cls.proc.stderr:
+                cls.proc.stderr.close()
 
     def test_01_status_reports_4m_token_readiness(self):
         """Verifies that /api/status advertises 4M-8M token ingestion capacity."""
@@ -124,7 +133,10 @@ class TestLargeContextIngestion(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=10)
-        self.assertEqual(ctx.exception.code, 413)
+        try:
+            self.assertEqual(ctx.exception.code, 413)
+        finally:
+            ctx.exception.close()
 
     def test_05_server_survives_after_oversized_413_rejection(self):
         """Regression C-01: server must not crash with ERR_HTTP_HEADERS_SENT after 413."""

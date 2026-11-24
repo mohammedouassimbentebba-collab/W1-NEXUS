@@ -50,9 +50,18 @@ class TestSecurityAudit(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if cls.proc and cls.proc.poll() is None:
-            cls.proc.terminate()
-            cls.proc.wait(timeout=3)
+        if cls.proc:
+            if cls.proc.poll() is None:
+                cls.proc.terminate()
+                try:
+                    cls.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    cls.proc.kill()
+                    cls.proc.wait(timeout=3)
+            if cls.proc.stdout:
+                cls.proc.stdout.close()
+            if cls.proc.stderr:
+                cls.proc.stderr.close()
 
     def test_01_execute_unauthorized_rejection(self):
         """Verifies that /api/execute strictly rejects requests without auth token."""
@@ -65,7 +74,10 @@ class TestSecurityAudit(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=5)
-        self.assertEqual(ctx.exception.code, 401)
+        try:
+            self.assertEqual(ctx.exception.code, 401)
+        finally:
+            ctx.exception.close()
 
     def test_02_execute_invalid_token_rejection(self):
         """Verifies that /api/execute strictly rejects requests with invalid auth token."""
@@ -81,7 +93,10 @@ class TestSecurityAudit(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=5)
-        self.assertEqual(ctx.exception.code, 401)
+        try:
+            self.assertEqual(ctx.exception.code, 401)
+        finally:
+            ctx.exception.close()
 
     def test_03_execute_authorized_success(self):
         """Verifies that /api/execute succeeds when providing valid X-Nexus-Auth-Token."""
@@ -102,7 +117,10 @@ class TestSecurityAudit(unittest.TestCase):
                 self.assertEqual(data.get("exit_code"), 0)
                 self.assertIn("AUTH_AUTHORIZED_PASS", data.get("stdout", ""))
         except urllib.error.HTTPError as err:
-            err_body = err.read().decode("utf-8")
+            try:
+                err_body = err.read().decode("utf-8")
+            finally:
+                err.close()
             self.fail(f"HTTPError {err.code}: {err_body}")
 
     def test_04_directory_traversal_rejection(self):
@@ -114,10 +132,14 @@ class TestSecurityAudit(unittest.TestCase):
         ]
         for url in traversal_urls:
             try:
-                urllib.request.urlopen(url, timeout=3)
+                with urllib.request.urlopen(url, timeout=3):
+                    pass
                 self.fail(f"Path traversal URL should have failed: {url}")
             except urllib.error.HTTPError as err:
-                self.assertIn(err.code, [403, 404])
+                try:
+                    self.assertIn(err.code, [403, 404])
+                finally:
+                    err.close()
 
     def test_05_c_sandbox_high_volume_pipe_throughput(self):
         """Verifies that C Sandbox handles massive stdout without pipe buffer deadlock."""
@@ -194,7 +216,10 @@ class TestSecurityAudit(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         data = json.loads(body)
-        self.assertIn(data.get("backend"), ("native_c_win32_job", "python_subprocess_fallback"))
+        self.assertIn(
+            data.get("backend"),
+            ("native_c_win32_job", "native_c_posix_seccomp", "python_subprocess_fallback"),
+        )
         self.assertNotIn("\nPWNED", data.get("stdout", ""))
 
     def test_13_malformed_host_header_does_not_crash_server(self):
@@ -276,7 +301,15 @@ class TestSecurityAudit(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=3)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def test_16_benchmarks_endpoint_async_returns_valid_json(self):
         """Verifies async /api/benchmarks serves valid JSON without error."""

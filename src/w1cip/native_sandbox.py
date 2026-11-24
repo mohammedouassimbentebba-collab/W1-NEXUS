@@ -237,61 +237,61 @@ def execute_sandboxed(
     if not is_windows:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(command, **popen_kwargs)
-    try:
-        raw_out, raw_err = proc.communicate(timeout=timeout_s)
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        raw_out = raw_out or b""
-        raw_err = raw_err or b""
-        truncated = len(raw_out) > cap or len(raw_err) > cap
-        stdout_str = raw_out[:cap].decode("utf-8", errors="replace")
-        stderr_str = raw_err[:cap].decode("utf-8", errors="replace")
-        return SandboxExecutionResult(
-            exit_code=proc.returncode if proc.returncode is not None else -1,
-            timed_out=False,
-            memory_exceeded=False,
-            peak_memory_bytes=0,
-            elapsed_ms=elapsed_ms,
-            stdout=stdout_str,
-            stderr=stderr_str,
-            backend="python_subprocess_fallback",
-            truncated=truncated,
-        )
-    except subprocess.TimeoutExpired:
-        # Kill entire process tree so shell=True grandchildren cannot keep pipes open past timeout
-        if is_windows:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
+    with subprocess.Popen(command, **popen_kwargs) as proc:
         try:
-            raw_out, raw_err = proc.communicate(timeout=2.0)
+            raw_out, raw_err = proc.communicate(timeout=timeout_s)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            raw_out = raw_out or b""
+            raw_err = raw_err or b""
+            truncated = len(raw_out) > cap or len(raw_err) > cap
+            stdout_str = raw_out[:cap].decode("utf-8", errors="replace")
+            stderr_str = raw_err[:cap].decode("utf-8", errors="replace")
+            return SandboxExecutionResult(
+                exit_code=proc.returncode if proc.returncode is not None else -1,
+                timed_out=False,
+                memory_exceeded=False,
+                peak_memory_bytes=0,
+                elapsed_ms=elapsed_ms,
+                stdout=stdout_str,
+                stderr=stderr_str,
+                backend="python_subprocess_fallback",
+                truncated=truncated,
+            )
         except subprocess.TimeoutExpired:
-            raw_out, raw_err = b"", b""
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        raw_out = raw_out or b""
-        raw_err = raw_err or b""
-        truncated = len(raw_out) > cap or len(raw_err) > cap
-        stdout_str = raw_out[:cap].decode("utf-8", errors="replace")
-        stderr_str = raw_err[:cap].decode("utf-8", errors="replace")
-        return SandboxExecutionResult(
-            exit_code=124,
-            timed_out=True,
-            memory_exceeded=False,
-            peak_memory_bytes=0,
-            elapsed_ms=elapsed_ms,
-            stdout=stdout_str,
-            stderr=stderr_str,
-            backend="python_subprocess_fallback",
-            truncated=truncated,
-        )
+            # Kill entire process tree so shell=True grandchildren cannot keep pipes open past timeout
+            if is_windows:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            try:
+                raw_out, raw_err = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                raw_out, raw_err = b"", b""
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            raw_out = raw_out or b""
+            raw_err = raw_err or b""
+            truncated = len(raw_out) > cap or len(raw_err) > cap
+            stdout_str = raw_out[:cap].decode("utf-8", errors="replace")
+            stderr_str = raw_err[:cap].decode("utf-8", errors="replace")
+            return SandboxExecutionResult(
+                exit_code=124,
+                timed_out=True,
+                memory_exceeded=False,
+                peak_memory_bytes=0,
+                elapsed_ms=elapsed_ms,
+                stdout=stdout_str,
+                stderr=stderr_str,
+                backend="python_subprocess_fallback",
+                truncated=truncated,
+            )
 
 
 def diagnose_sandbox_status() -> dict[str, Any]:

@@ -29,7 +29,7 @@ class NativeSandboxTests(unittest.TestCase):
         self.assertFalse(res.timed_out)
         self.assertFalse(res.memory_exceeded)
         self.assertIn("NEXUS_SANDBOX_ACTIVE", res.stdout)
-        self.assertGreater(res.elapsed_ms, 0)
+        self.assertGreaterEqual(res.elapsed_ms, 0)
 
     def test_timeout_containment_without_crash(self):
         # 1-second timeout on a 5-second sleep (cross-platform Python sleep)

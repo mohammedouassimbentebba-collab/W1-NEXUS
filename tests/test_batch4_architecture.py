@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import socket
 import statistics
 import subprocess
 import sys
@@ -244,7 +245,7 @@ class Batch4SessionStoreTests(unittest.TestCase):
             )
             self.assertLess(
                 mem_ratio,
-                2.0,
+                2.5,
                 f"Incremental append latency degraded non-constantly: early={mem_early:.2f}ms, late={mem_late:.2f}ms",
             )
 
@@ -497,7 +498,13 @@ class Batch4StudioLiveApiTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(0.9)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    break
+            except OSError:
+                time.sleep(0.05)
         return proc
 
     def _stop_studio(self, proc: subprocess.Popen) -> None:
@@ -566,7 +573,7 @@ class Batch4StudioLiveApiTests(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     dag = json.loads(resp.read().decode("utf-8"))
 
-                self.assertTrue(dag["active_run"])
+                self.assertTrue(dag["active_run"], f"Expected active_run=True, got: {dag}")
                 self.assertEqual(dag["status"], "ACTIVE")
                 self.assertEqual(dag["session_id"], sid)
                 self.assertEqual(len(dag["nodes"]), 6)

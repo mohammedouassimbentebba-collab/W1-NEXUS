@@ -156,7 +156,7 @@ async function queryLiveStatus(forceRefresh = false) {
   let probeStatus = 'LIVE';
   let probeError = null;
   try {
-    const live = await runPythonJsonQuery(pyCode, [], 5000);
+    const live = await runPythonJsonQuery(pyCode, [], 15000);
     rustDiag = live.rust_core || {};
     sandboxDiag = live.c_sandbox || {};
   } catch (err) {
@@ -250,7 +250,7 @@ async function queryLiveDag() {
   ].join('\n');
 
   try {
-    const dag = await runPythonJsonQuery(pyCode, [sessionDb], 5000);
+    const dag = await runPythonJsonQuery(pyCode, [sessionDb], 15000);
     return { ...dag, timestamp: Date.now() };
   } catch (err) {
     return {

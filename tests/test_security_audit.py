@@ -10,6 +10,7 @@ Verifies:
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -22,6 +23,17 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from w1cip.native_sandbox import execute_sandboxed, diagnose_sandbox_status
+
+
+def _wait_for_port(host: str, port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError(f"Server on {host}:{port} did not become ready within {timeout}s")
 
 
 class TestSecurityAudit(unittest.TestCase):
@@ -45,8 +57,8 @@ class TestSecurityAudit(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
 
-        # Wait for server to bind
-        time.sleep(1.0)
+        # Wait deterministically for server to bind
+        _wait_for_port("127.0.0.1", cls.test_port, timeout=5.0)
 
     @classmethod
     def tearDownClass(cls):
@@ -278,7 +290,7 @@ class TestSecurityAudit(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         try:
-            time.sleep(0.8)
+            _wait_for_port("127.0.0.1", broken_port, timeout=5.0)
             import http.client
             # Send 3 consecutive requests (> MAX_CONCURRENT_EXEC=2) to verify no 429 permanent lockout
             for i in range(3):

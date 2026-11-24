@@ -7,8 +7,10 @@ Verifies:
 4. DoS protection: cleanly rejects requests exceeding 32MB with HTTP 413.
 """
 
+import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -18,6 +20,17 @@ import urllib.request
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _wait_for_port(host: str, port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError(f"Server on {host}:{port} did not become ready within {timeout}s")
 
 
 class TestLargeContextIngestion(unittest.TestCase):
@@ -40,7 +53,7 @@ class TestLargeContextIngestion(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(1.0)
+        _wait_for_port("127.0.0.1", cls.test_port, timeout=5.0)
 
     @classmethod
     def tearDownClass(cls):
@@ -118,25 +131,29 @@ class TestLargeContextIngestion(unittest.TestCase):
             print(f"\n[4M-Token Ingestion Benchmark]: Ingested {result['bytes_received']} bytes (~{result['estimated_tokens']:,} tokens) in {result['elapsed_ms']}ms -> Throughput: {result['throughput_mb_sec']} MB/s ({result['tokens_per_sec']:,} tokens/sec)")
 
     def test_04_reject_exceeding_32mb_payload(self):
-        """Verifies that payloads exceeding the 32MB ceiling receive HTTP 413."""
-        url = f"http://127.0.0.1:{self.test_port}/api/ingest"
-        # 34 MB payload (exceeds 32 MB limit)
-        oversized = b"A" * (34 * 1024 * 1024)
-        req = urllib.request.Request(
-            url,
-            data=oversized,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "X-Nexus-Auth-Token": self.test_token,
-            },
-            method="POST",
-        )
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(req, timeout=10)
+        """Verifies that payloads exceeding the 32MB ceiling receive HTTP 413 deterministically."""
+        total_bytes = 34 * 1024 * 1024
+        chunk = b"A" * (1024 * 1024)
+        conn = http.client.HTTPConnection("127.0.0.1", self.test_port, timeout=10)
         try:
-            self.assertEqual(ctx.exception.code, 413)
+            conn.putrequest("POST", "/api/ingest")
+            conn.putheader("Host", f"127.0.0.1:{self.test_port}")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("X-Nexus-Auth-Token", self.test_token)
+            conn.putheader("Content-Length", str(total_bytes))
+            conn.endheaders()
+            # Stream in 1MB chunks: on Linux loopback, server's early 413 + close may raise
+            # BrokenPipeError/ConnectionResetError on final chunks while 413 is already queued to read.
+            for _ in range(34):
+                try:
+                    conn.send(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 413)
         finally:
-            ctx.exception.close()
+            conn.close()
 
     def test_05_server_survives_after_oversized_413_rejection(self):
         """Regression C-01: server must not crash with ERR_HTTP_HEADERS_SENT after 413."""

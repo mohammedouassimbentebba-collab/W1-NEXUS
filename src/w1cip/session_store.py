@@ -490,10 +490,11 @@ class SessionStore:
         self._use_incremental = replay_validator is replay_protocol_log
         self._checkpoint_interval = max(0, int(checkpoint_interval))
         self._incremental_states: dict[str, _IncrementalSessionState] = {}
-        selected_schema_dir = (
+        self._schema_dir = (
             Path(schema_dir) if schema_dir is not None else _default_schema_directory()
         )
-        self._envelope_validator = _build_envelope_validator(selected_schema_dir)
+        self._envelope_validator: Draft202012Validator | None = None
+        self._envelope_validator_loaded = False
         self._connection = sqlite3.connect(
             str(database_path),
             isolation_level=None,
@@ -778,6 +779,9 @@ class SessionStore:
         return self._trusted_recorders
 
     def _structural_errors(self, envelope: dict[str, Any]) -> list[str]:
+        if not self._envelope_validator_loaded:
+            self._envelope_validator = _build_envelope_validator(self._schema_dir)
+            self._envelope_validator_loaded = True
         if self._envelope_validator is None:
             return []
         errors: list[str] = []

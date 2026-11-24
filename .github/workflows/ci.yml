@@ -84,18 +84,7 @@ jobs:
         run: node bin/w1-nexus.js validate --strict-native --json
 
       - name: "[Path 1 - Native] Run Full Native, Security, Ingestion & Core Tests"
-        run: |
-          python -W error::ResourceWarning -m unittest -v \
-            tests.test_batch4_architecture \
-            tests.test_preflight_and_hardening \
-            tests.test_native_accelerator \
-            tests.test_native_sandbox \
-            tests.stress_test_dag_and_state \
-            tests.test_orchestrator_core \
-            tests.test_security_audit \
-            tests.test_large_context_ingestion \
-            tests.test_session_store \
-            tests.test_credential_broker
+        run: python -W error::ResourceWarning -m unittest -v tests.test_batch4_architecture tests.test_preflight_and_hardening tests.test_native_accelerator tests.test_native_sandbox tests.stress_test_dag_and_state tests.test_orchestrator_core tests.test_security_audit tests.test_large_context_ingestion tests.test_session_store tests.test_credential_broker
 
       # -----------------------------------------------------------------------
       # PATH 2: FORCED FALLBACK (W1_DISABLE_NATIVE=1)
@@ -117,14 +106,7 @@ jobs:
       - name: "[Path 2 - Fallback] Run Regression Tests under W1_DISABLE_NATIVE=1"
         env:
           W1_DISABLE_NATIVE: "1"
-        run: |
-          python -W error::ResourceWarning -m unittest -v \
-            tests.test_batch4_architecture \
-            tests.test_preflight_and_hardening \
-            tests.test_native_sandbox \
-            tests.test_orchestrator_core \
-            tests.test_security_audit \
-            tests.test_large_context_ingestion
+        run: python -W error::ResourceWarning -m unittest -v tests.test_batch4_architecture tests.test_preflight_and_hardening tests.test_native_sandbox tests.test_orchestrator_core tests.test_security_audit tests.test_large_context_ingestion
 
   non-ascii-path-build:
     name: Non-ASCII Path Build Guard (${{ matrix.os }})
